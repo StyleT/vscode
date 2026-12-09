@@ -372,6 +372,9 @@ suite('AcpAgent helpers', () => {
 		assert.strictEqual(choosePermissionOption(options, true, 'always'), 'always');
 		assert.strictEqual(choosePermissionOption(options, true, undefined), 'once');
 		assert.strictEqual(choosePermissionOption(options, false, undefined), 'no');
+		assert.strictEqual(choosePermissionOption(options, false, 'always'), 'no');
+		assert.strictEqual(choosePermissionOption(options, true, 'no'), 'once');
+		assert.strictEqual(choosePermissionOption(options.slice(0, 2), false, 'always'), undefined);
 		assert.strictEqual(choosePermissionOption([], false, undefined), undefined);
 	});
 

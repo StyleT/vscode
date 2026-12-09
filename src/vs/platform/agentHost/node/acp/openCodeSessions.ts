@@ -5,6 +5,7 @@
 
 import { execFile } from 'child_process';
 import { isDeepStrictEqual, promisify } from 'util';
+import { localize } from '../../../../nls.js';
 import type { IAgentHostAcpAgentConfig } from '../../common/agentHostSchema.js';
 import { MessageAttachmentKind, MessageKind, ResponsePartKind, TurnState, type MessageAttachment, type Turn } from '../../common/state/sessionState.js';
 
@@ -19,19 +20,19 @@ interface INativeMessage {
 	readonly outcome?: string;
 }
 
-const exec = promisify(execFile);
+type RunOpenCode = (command: string, args: string[], options: { cwd?: string; env: NodeJS.ProcessEnv; timeout: number; maxBuffer?: number }) => Promise<{ stdout: string }>;
 
 /** Uses the same executable, environment, and native OpenCode store as the ACP peer. */
 export class OpenCodeSessions {
-	constructor(private readonly config: IAgentHostAcpAgentConfig) { }
+	constructor(private readonly config: IAgentHostAcpAgentConfig, private readonly run: RunOpenCode = promisify(execFile)) { }
 
 	async modelIds(): Promise<readonly string[]> {
-		const { stdout } = await exec(this.config.command, ['models', '--standalone'], { env: { ...process.env, ...this.config.env }, timeout: 15_000 });
+		const { stdout } = await this.run(this.config.command, ['models', '--standalone'], { env: { ...process.env, ...this.config.env }, timeout: 15_000 });
 		return stdout.split(/\r?\n/).map(line => line.trim()).filter(id => id.includes('/'));
 	}
 
 	private async request<T>(cwd: string, sessionId: string, operation: string, args: string[]): Promise<T> {
-		const { stdout } = await exec(this.config.command, ['api', '--standalone', operation, '--param', 'sessionID=' + sessionId, ...args], {
+		const { stdout } = await this.run(this.config.command, ['api', '--standalone', operation, '--param', 'sessionID=' + sessionId, ...args], {
 			cwd, env: { ...process.env, ...this.config.env }, timeout: 30_000, maxBuffer: 32 * 1024 * 1024,
 		});
 		return JSON.parse(stdout) as T;
@@ -47,7 +48,7 @@ export class OpenCodeSessions {
 			messages.push(...page.data);
 			next = page.cursor?.next;
 			if (next && cursors.has(next)) {
-				throw new Error('OpenCode returned a repeated message cursor.');
+				throw new Error(localize('openCode.repeatedCursor', "OpenCode returned a repeated message cursor."));
 			}
 			if (next) {
 				cursors.add(next);
@@ -98,20 +99,22 @@ export class OpenCodeSessions {
 		const messages = await this.messages(cwd, sessionId);
 		const index = messages.findIndex(m => m.id === anchor);
 		if (index < 0) {
-			throw new Error('Cannot match the selected turn to a native OpenCode message.');
+			throw new Error(localize('openCode.unknownAnchor', "Cannot match the selected turn to a native OpenCode message."));
 		}
 		const nextUser = messages.findIndex((m, i) => i > index && m.type === 'user');
 		const prefix = nextUser < 0 ? messages : messages.slice(0, nextUser);
 		const before = nextUser < 0 ? undefined : messages[nextUser].id;
 		const child = await this.request<{ data: { id: string } }>(cwd, sessionId, 'session.fork', ['--data', JSON.stringify({ before })]);
-		if (!child.data.id || child.data.id === sessionId) {
-			throw new Error('OpenCode did not return a separate native session.');
+		if (typeof child?.data?.id !== 'string' || !child.data.id || child.data.id === sessionId) {
+			throw new Error(localize('openCode.invalidChild', "OpenCode did not return a separate native session."));
 		}
 		const copied = await this.messages(cwd, child.data.id);
 		// The native service assigns new message IDs. Never bind a child at an uncertain boundary.
+		const copiedIds = new Set(copied.map(message => message.id));
 		const textParts = (message: INativeMessage) => message.content?.map(part => [part.type, part.text]);
-		if (copied.length !== prefix.length || copied.some((m, i) => m.type !== prefix[i].type || m.text !== prefix[i].text || !isDeepStrictEqual(textParts(m), textParts(prefix[i])))) {
-			throw new Error('The native OpenCode fork does not match the selected prefix.');
+		if (copied.length !== prefix.length || copiedIds.size !== copied.length || copied.some((m, i) =>
+			typeof m.id !== 'string' || !m.id || m.type !== prefix[i].type || m.text !== prefix[i].text || !isDeepStrictEqual(textParts(m), textParts(prefix[i])))) {
+			throw new Error(localize('openCode.invalidPrefix', "The native OpenCode fork does not match the selected prefix."));
 		}
 		const childIds = new Map(prefix.map((m, i) => [m.id, copied[i].id]));
 		const anchors = new Map<string, string>();
