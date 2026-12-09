@@ -5,7 +5,7 @@
 
 import * as dom from '../../../../base/browser/dom.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
-import { MutableDisposable } from '../../../../base/common/lifecycle.js';
+import { DisposableStore, markAsSingleton, MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { localize } from '../../../../nls.js';
 import { AccessibleContentProvider, AccessibleViewProviderId, AccessibleViewType } from '../../../../platform/accessibility/browser/accessibleView.js';
 import { AccessibleViewRegistry, IAccessibleViewImplementation } from '../../../../platform/accessibility/browser/accessibleViewRegistry.js';
@@ -24,15 +24,19 @@ import { ITelemetryService } from '../../../../platform/telemetry/common/telemet
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
 import { EditorPaneDescriptor, IEditorPaneRegistry } from '../../../../workbench/browser/editor.js';
 import { EditorPane } from '../../../../workbench/browser/parts/editor/editorPane.js';
+import { getManagementModalAccessibilityHelp } from '../../../../workbench/browser/managementModal/managementModal.js';
 import { EditorExtensions, IEditorOpenContext } from '../../../../workbench/common/editor.js';
 import { AccessibilityVerbositySettingId } from '../../../../workbench/contrib/accessibility/browser/accessibilityConfiguration.js';
 import { CHAT_AUTOMATIONS_ENABLED_SETTING } from '../../../../workbench/contrib/chat/common/automations/automationsEnabled.js';
 import { IEditorGroup } from '../../../../workbench/services/editor/common/editorGroupsService.js';
 import { IEditorService } from '../../../../workbench/services/editor/common/editorService.js';
 import { ISessionsService } from '../../../../workbench/contrib/sessions/browser/sessionsService.js';
-import { AUTOMATIONS_MODAL_SETTING, AutomationsEditorInput } from './automationsEditorInput.js';
+import { AUTOMATIONS_MODAL_SETTING } from '../common/automationsSettings.js';
+import { AutomationsEditorInput } from './automationsEditorInput.js';
 import { AutomationCommands } from './automationCommands.js';
-import { AutomationsModalWidget } from './automationsModalWidget.js';
+import { AutomationsModalWidget, IAutomationsModalViewState } from './automationsModalWidget.js';
+import { AUTOMATIONS_MODAL_SAMPLE_CATALOGUE_SETTING, SampleAutomationService } from './automationsModalSampleCatalogue.js';
+import { IAutomationService } from '../../../../workbench/contrib/chat/common/automations/automationService.js';
 
 const AutomationsEditorFocusedContext = new RawContextKey<boolean>('automationsEditorFocused', false);
 
@@ -42,6 +46,13 @@ export class AutomationsEditor extends EditorPane {
 	private scopedContext: IScopedContextKeyService | undefined;
 	private widgetInstantiationService: IInstantiationService | undefined;
 	private readonly widget = this._register(new MutableDisposable<AutomationsModalWidget>());
+	/** Where the modal was when it last closed in this window, so reopening it returns there. */
+	private static viewState: IAutomationsModalViewState | undefined;
+	/** Prototype only: the sample catalogue's services for this editor, alive while the widget uses them. */
+	private readonly sample = this._register(new MutableDisposable<DisposableStore>());
+	private sampleInstantiationService: IInstantiationService | undefined;
+	/** Prototype only: the sample catalogue itself, kept for the window until the setting changes. */
+	private static sampleService: SampleAutomationService | undefined;
 
 	constructor(
 		group: IEditorGroup,
@@ -58,7 +69,11 @@ export class AutomationsEditor extends EditorPane {
 	) {
 		super(AutomationsEditor.ID, group, telemetryService, themeService, storageService);
 		this._register(configurationService.onDidChangeConfiguration(event => {
-			if ([AUTOMATIONS_MODAL_SETTING, CHAT_AUTOMATIONS_ENABLED_SETTING, ChatAIDisabledSettingId].some(key => event.affectsConfiguration(key))) {
+			if ([AUTOMATIONS_MODAL_SETTING, CHAT_AUTOMATIONS_ENABLED_SETTING, ChatAIDisabledSettingId, AUTOMATIONS_MODAL_SAMPLE_CATALOGUE_SETTING].some(key => event.affectsConfiguration(key))) {
+				if (event.affectsConfiguration(AUTOMATIONS_MODAL_SAMPLE_CATALOGUE_SETTING)) {
+					this.clearWidget();
+					this.clearSample();
+				}
 				this.updateWidget();
 				if (!this.isEnabled() && this.input) {
 					void this.editorService.closeEditor({ editor: this.input, groupId: this.group.id }).catch(error => {
@@ -89,12 +104,12 @@ export class AutomationsEditor extends EditorPane {
 		if (visible) {
 			this.updateWidget();
 		} else {
-			this.widget.clear();
+			this.clearWidget();
 		}
 	}
 
 	override clearInput(): void {
-		this.widget.clear();
+		this.clearWidget();
 		super.clearInput();
 	}
 
@@ -103,11 +118,24 @@ export class AutomationsEditor extends EditorPane {
 			return;
 		}
 		if (!this.isEnabled() || !this.isVisible()) {
-			this.widget.clear();
+			this.clearWidget();
 			return;
 		}
 		if (!this.widget.value) {
-			this.widget.value = this.widgetInstantiationService.createInstance(AutomationsModalWidget, this.container, async () => {
+			let instantiationService = this.widgetInstantiationService;
+			if (this.configurationService.getValue<boolean>(AUTOMATIONS_MODAL_SAMPLE_CATALOGUE_SETTING) === true) {
+				// The sample catalogue lasts for the window, like the saved place, so a run started from it or a sample dev box
+				// connected from it is still there when the modal reopens.
+				AutomationsEditor.sampleService ??= markAsSingleton(new SampleAutomationService());
+				if (!this.sample.value || !this.sampleInstantiationService) {
+					const sample = this.sample.value = new DisposableStore();
+					this.sampleInstantiationService = sample.add(this.widgetInstantiationService.createChild(new ServiceCollection([IAutomationService, AutomationsEditor.sampleService])));
+				}
+				instantiationService = this.sampleInstantiationService;
+			} else {
+				this.clearSample();
+			}
+			this.widget.value = instantiationService.createInstance(AutomationsModalWidget, this.container, async () => {
 				if (this.input) {
 					await this.editorService.closeEditor({ editor: this.input, groupId: this.group.id });
 				}
@@ -118,8 +146,30 @@ export class AutomationsEditor extends EditorPane {
 				}
 				await this.sessionsService.openSession(resource, { preserveFocus: false, source: 'automation' });
 			});
+			if (AutomationsEditor.viewState) {
+				this.widget.value.restoreViewState(AutomationsEditor.viewState);
+			}
 		}
 		this.widget.value.layout();
+	}
+
+	private clearWidget(): void {
+		if (this.widget.value) {
+			AutomationsEditor.viewState = this.widget.value.getViewState();
+		}
+		this.widget.clear();
+	}
+
+	private clearSample(): void {
+		this.sample.clear();
+		this.sampleInstantiationService = undefined;
+		AutomationsEditor.sampleService?.dispose();
+		AutomationsEditor.sampleService = undefined;
+	}
+
+	override dispose(): void {
+		this.clearWidget();
+		super.dispose();
 	}
 
 	private isEnabled(): boolean {
@@ -164,13 +214,14 @@ class AutomationsModalAccessibleView implements IAccessibleViewImplementation {
 			AccessibleViewProviderId.Automations,
 			{ type: this.type },
 			() => this.type === AccessibleViewType.Help ? [
-				localize('automations.modal.help.overview', "You are in the Automations modal. It uses the same provider-owned automations as the default view. Closing the modal does not stop automations."),
-				localize('automations.modal.help.navigation', "Use Tab and Shift+Tab to reach categories, search, state filter, Sort By, creation controls, and the table. Use Down Arrow from Search to enter the table, then Up and Down Arrow to navigate. Enter opens the selected automation's details. Close Details returns focus to the table. Escape closes the modal and returns focus to its opener."),
-				localize('automations.modal.help.actions', "Use Sort By to choose a column and sort direction. The On column contains enable checkboxes. Right-click a row or press Shift+F10 on the focused row to edit, run, enable, disable, or delete that automation. Edit opens the automation dialog with its saved values. Save applies your changes; Cancel or Escape leaves it unchanged and returns to the modal. Run requests execution from the automation's provider; Last run updates when the provider publishes progress. Delete asks for confirmation before removing the automation, its run history, and associated sessions. Escape dismisses the menu and returns focus to the table. Unavailable providers cannot be changed. Create with Agent starts a new draft. Create Manually opens a separate automation dialog; its dropdown offers Import Automation. Escape closes only the top dialog. View options offers Refresh cloud automations and, when available, Show automations created by others."),
-				localize('automations.modal.help.history', "The details pane includes run history for only the selected automation. Tab into the sessions list, use Up and Down Arrow to navigate, and press Enter to open a run. Opening a run closes the modal and opens that exact session. History updates as providers publish runs and sessions become available. Loading and unavailable messages mean history may be incomplete. Closing details stops observing that history."),
-				localize('automations.modal.help.historyPages', "History initially shows the ten most recent entries, plus sessions that are running or need input. Activate Show More to reveal twenty more entries and focus the first newly shown entry. No history is deleted."),
-				localize('automations.modal.help.moreActions', "The row context menu also offers Open on GitHub, Duplicate, Export, and Remove end date when applicable. Run remains unavailable while its request is pending or waiting for history. At narrow widths, categories, catalogue and details are stacked vertically; scroll to reach details."),
-				localize('automations.modal.help.scope', "The default Automations view also offers history across all automations and templates. Turn off chat.automations.modal to return to that view."),
+				localize('automations.modal.help.overview', "You are in the Automations modal, which lists your automations, the sessions they started and templates."),
+				localize('automations.modal.help.navigation', "The sidebar lists Session history and Templates, then the automation categories. Every page offers Create with Agent and Create Manually. On a category, the filters are the state filter, the environments, workspace and harness filters when they show, Refresh, and search. In the state filter, use Left and Right Arrow to move between options."),
+				...getManagementModalAccessibilityHelp(),
+				localize('automations.modal.help.filters', "The environments button lists where automations run; choose one to filter the table, connect a remote, or open Manage Remotes."),
+				localize('automations.modal.help.status', "The top bar shows loading and host problems. Their details show on hover and in the Accessible View, {0}.", '<keybinding:editor.action.accessibleView>'),
+				localize('automations.modal.help.actions', "Each row ends with Run Now, Edit and More Actions, which show on hover, selection or keyboard focus. Select Last run to open that run's session, or its page on GitHub for a cloud run without one. A schedule's hover shows its cron expression, time zone and next run; with the automation's details open, the Accessible View shows them too. Edit and Create Manually open a form beside the list, and the dropdown beside Create Manually offers Import Automation. On Templates, select a template to open the form with its values. Create with Agent closes the modal and starts a chat where you describe the automation."),
+				localize('automations.modal.help.history', "Session history lists the sessions automations started, newest first, and an automation's details list the sessions it started. Sessions that can open are buttons: use Tab to move between them, and Enter or Space to open one, which closes the modal. A failed session offers Run Again, inline and in its context menu. Activate Show More at the end of a list to show more sessions."),
+				localize('automations.modal.help.scope', "To return to the cards and history view, choose Switch to Previous View in View options."),
 			].join('\n') : editor.getAccessibilityContent(),
 			() => { if (dom.isHTMLElement(focused) && focused.isConnected) { focused.focus(); } else { editor.focus(); } },
 			AccessibilityVerbositySettingId.Automations,

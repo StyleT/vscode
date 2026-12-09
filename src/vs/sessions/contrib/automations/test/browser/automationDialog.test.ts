@@ -13,7 +13,7 @@ import { Button } from '../../../../../base/browser/ui/button/button.js';
 import { Dialog } from '../../../../../base/browser/ui/dialog/dialog.js';
 import { SelectBox } from '../../../../../base/browser/ui/selectBox/selectBox.js';
 import { DeferredPromise, timeout } from '../../../../../base/common/async.js';
-import { CancellationToken } from '../../../../../base/common/cancellation.js';
+import { CancellationToken, CancellationTokenSource } from '../../../../../base/common/cancellation.js';
 import { StandardMouseEvent } from '../../../../../base/browser/mouseEvent.js';
 import { Codicon } from '../../../../../base/common/codicons.js';
 import { Action, IAction } from '../../../../../base/common/actions.js';
@@ -59,7 +59,7 @@ import { ChatContextKeys } from '../../../../../workbench/contrib/chat/common/ac
 import { IChatSessionsService } from '../../../../../workbench/contrib/chat/common/chatSessionsService.js';
 import { ChatEntitlement, IChatEntitlementService } from '../../../../../workbench/services/chat/common/chatEntitlementService.js';
 import { ChatInputPart, IChatInputPartOptions } from '../../../../../workbench/contrib/chat/browser/widget/input/chatInputPart.js';
-import { IAutomationDescriptor, IAutomationSessionTemplate } from '../../../../../workbench/contrib/chat/common/automations/automation.js';
+import { AutomationTarget, AutomationWorkspaceIsolation, IAutomationDescriptor, IAutomationSessionTemplate } from '../../../../../workbench/contrib/chat/common/automations/automation.js';
 import { CHAT_CLOUD_AUTOMATIONS_ENABLED_SETTING } from '../../../../../workbench/contrib/chat/common/automations/automationsEnabled.js';
 import { automationScheduleToLocal, automationScheduleToUTC } from '../../../../../workbench/contrib/chat/common/automations/schedule.js';
 import { AutomationCatalogueState, AutomationRepositoryOwnershipUnavailableError, AutomationToolCatalog, IAutomationCustomizationChoice, IAutomationProviderConfiguration, IAutomationService, IAutomationTool, IAutomationWorkspaceTarget } from '../../../../../workbench/contrib/chat/common/automations/automationService.js';
@@ -78,9 +78,11 @@ import { ISessionsManagementService } from '../../../../../workbench/contrib/ses
 import { ISessionsProvidersService } from '../../../../../workbench/contrib/sessions/browser/sessionsProvidersService.js';
 import { registerMobileSheetNavigation } from '../../../../../workbench/contrib/sessions/browser/mobile/mobileSheetNavigation.js';
 import { DefaultAutomationDialogService } from '../../browser/defaultAutomationDialogService.js';
+import { IAutomationDialogInlineForm, setAutomationDialogInlineHost } from '../../browser/automationDialogService.js';
 import { MobileAutomationDialogService } from '../../../mobile/browser/mobileAutomationDialogService.js';
-import { AutomationCustomizationSelection, AutomationIsolationGroupActionViewItem, AutomationSessionDraftSynchronizer, buildAutomationDisableConditions, canSelectAutomationWorkspace, getAutomationDialogProviders, getAutomationEndDateError, IFormState, IValidationState, isAutomationDialogPopupTarget, MobileAutomationsWorkspacePicker, registerAutomationDialogKeyboardNavigation, renderForm, shouldPassThroughAutomationDialogCommand, updateSaveButtonState } from '../../browser/automationDialog.js';
+import { AutomationCustomizationSelection, AutomationIsolationGroupActionViewItem, AutomationSessionDraftSynchronizer, buildAutomationDisableConditions, canSelectAutomationWorkspace, getAutomationDialogProviders, getAutomationEndDateError, IAutomationDialogMessage, IFormState, IValidationState, isAutomationDialogPopupTarget, MobileAutomationsWorkspacePicker, registerAutomationDialogKeyboardNavigation, renderForm, shouldPassThroughAutomationDialogCommand, updateSaveButtonState } from '../../browser/automationDialog.js';
 import { AutomationInputCompletions } from '../../browser/automationInputCompletions.js';
+import { AUTOMATIONS_MODAL_SETTING } from '../../common/automationsSettings.js';
 import { AutomationIsolationModel } from '../../common/isolationGroupModel.js';
 import { SessionHostKind } from '../../../../../workbench/services/sessions/browser/sessionHost.js';
 import { stubSessionHosts } from '../../../../../workbench/contrib/sessions/test/browser/sessionHostTestUtils.js';
@@ -2852,6 +2854,96 @@ suite('Automation dialog creation', () => {
 		assert.deepStrictEqual((await dialog.result)?.kind, 'create');
 	});
 
+	/** A surface like the Automations modal: it replaces its form unless that form can't close. */
+	function registerInlineHost() {
+		const host = DOM.append(DOM.getActiveDocument().body, DOM.$('.test-inline-host'));
+		disposables.add(toDisposable(() => host.remove()));
+		const contextKeyService = disposables.add(new ContextKeyService(new TestConfigurationService()));
+		const forms: IAutomationDialogInlineForm[] = [];
+		const closed: boolean[] = [];
+		disposables.add(setAutomationDialogInlineHost({
+			acquire: (_title, form) => {
+				if (forms.length > closed.length && !forms.at(-1)!.tryClose()) {
+					return 'busy';
+				}
+				forms.push(form);
+				const cancellation = new CancellationTokenSource();
+				return { container: host, contextKeyService, token: cancellation.token, done: saved => { closed.push(saved); cancellation.dispose(); } };
+			},
+		}));
+		return { forms, closed };
+	}
+
+	test('an inline form can\'t be dismissed or replaced while its save commits, and keeps a failed save', async () => {
+		const inline = registerInlineHost();
+		const started = new DeferredPromise<void>();
+		const committed = new DeferredPromise<void>();
+		const dialog = openDialog({
+			commit: async () => {
+				void started.complete();
+				await committed.p;
+			},
+		});
+		dialog.setPrompt('Review changes');
+		dialog.setName('Nightly review');
+		dialog.saveButton.click();
+		await started.p;
+		const dismissed = inline.forms[0].tryClose();
+		const replacement = await openDialog({ initialValues: { name: 'Other', prompt: 'Other', schedule: { interval: 'daily', scheduleHour: 9, scheduleMinute: 0, scheduleDay: 1 } } }).result;
+		const standalone = !!DOM.getActiveDocument().querySelector('.monaco-dialog-box');
+		void committed.error(new Error('Save failed'));
+		await timeout(0);
+		const failed = {
+			open: dialog.container.contains(dialog.saveButton),
+			error: dialog.container.querySelector('.automation-dialog-notification-center')?.textContent,
+			name: dialog.nameInput.value,
+			save: dialog.saveButton.textContent,
+		};
+		const closedAfterFailure = inline.forms[0].tryClose();
+		assert.deepStrictEqual({ dismissed, replacement, standalone, forms: inline.forms.length, failed, closedAfterFailure, result: await dialog.result, closed: inline.closed }, {
+			dismissed: false, replacement: undefined, standalone: false, forms: 1,
+			failed: { open: true, error: 'Save failed', name: 'Nightly review', save: 'Create' },
+			closedAfterFailure: true, result: undefined, closed: [false],
+		});
+	});
+
+	test('an inline form that closes as its save finishes preparing never commits', async () => {
+		const inline = registerInlineHost();
+		let closeWhilePreparing = false;
+		let commits = 0;
+		const dialog = openDialog({ commit: async () => { commits++; } }, undefined, undefined, undefined, true, true, true, undefined, {
+			// Asked while the save builds its result, after its cancellable waits finished, so only the commit guard can stop it.
+			supportsContinueSession: () => {
+				if (closeWhilePreparing) {
+					closeWhilePreparing = false;
+					inline.forms[0].tryClose();
+				}
+				return false;
+			},
+		});
+		dialog.setPrompt('Review changes');
+		closeWhilePreparing = true;
+		dialog.saveButton.click();
+		const saving = dialog.saveButton.textContent;
+		const result = await dialog.result;
+		await timeout(0);
+		assert.deepStrictEqual({ saving, closedWhilePreparing: !closeWhilePreparing, result, commits, closed: inline.closed }, { saving: 'Saving…', closedWhilePreparing: true, result: undefined, commits: 0, closed: [false] });
+	});
+
+	test('a form that replaces an inline form keeps the inline popup layer after the replaced form cleans up', async () => {
+		const inline = registerInlineHost();
+		const first = openDialog();
+		const second = openDialog();
+		await first.result;
+		await timeout(0);
+		const whileSecondOpen = first.container.classList.contains('automation-dialog-inline-open');
+		second.cancelButton.click();
+		await second.result;
+		assert.deepStrictEqual({ forms: inline.forms.length, closed: inline.closed, whileSecondOpen, afterClose: first.container.classList.contains('automation-dialog-inline-open') }, {
+			forms: 2, closed: [false, false], whileSecondOpen: true, afterClose: false,
+		});
+	});
+
 	test('phone Back discards a draft but cannot interrupt a commit', async () => {
 		let back: (() => void) | undefined;
 		const phoneNavigation = (dismiss: () => void) => {
@@ -3095,6 +3187,27 @@ suite('Automation dialog creation', () => {
 		});
 	});
 
+	test('a failed customizations load offers Retry with the Automations modal on, and hides the section with it off', async () => {
+		const fail = async (modal: boolean) => {
+			const choices = new DeferredPromise<readonly IAutomationCustomizationChoice[] | undefined>();
+			const dialog = openDialog({}, async () => choices.p);
+			await dialog.configurationService.setUserConfiguration(AUTOMATIONS_MODAL_SETTING, modal);
+			void choices.error(new Error('Bundling failed'));
+			await timeout(0);
+			const shown = {
+				notification: dialog.container.querySelector('.automation-dialog-notification-center:not([aria-hidden="true"])')?.textContent,
+				customizations: dialog.container.querySelector<HTMLElement>('.automation-customizations')?.style.display,
+			};
+			dialog.cancelButton.click();
+			await dialog.result;
+			return shown;
+		};
+		assert.deepStrictEqual({ off: await fail(false), on: await fail(true) }, {
+			off: { notification: undefined, customizations: 'none' },
+			on: { notification: 'Customizations couldn\'t be loaded. Saving includes every enabled customization.Retry', customizations: '' },
+		});
+	});
+
 	for (const { label, prompt, name } of [
 		{ label: 'short prompt', prompt: '  Review changes  ', name: 'Review changes' },
 		{ label: 'multiline whitespace', prompt: '\n Review\t the  changes\n today ', name: 'Review the changes today' },
@@ -3244,6 +3357,131 @@ suite('Automation dialog creation', () => {
 			assert.deepStrictEqual({ requests: requests.length, beforeLoad, afterLoad: await waited }, {
 				requests: 2, beforeLoad: undefined, afterLoad: ['plugin'],
 			});
+		});
+
+		test('reports a failed load in the dialog notification with Retry, without showing an empty list or a selection', async () => {
+			const requests: DeferredPromise<readonly IAutomationCustomizationChoice[] | undefined>[] = [];
+			const messages: (IAutomationDialogMessage | undefined)[] = [];
+			const container = DOM.$('div');
+			const selection = disposables.add(new AutomationCustomizationSelection(
+				container,
+				upcastPartial<IAutomationService>({
+					getCustomizationChoices: async () => {
+						const result = new DeferredPromise<readonly IAutomationCustomizationChoice[] | undefined>();
+						requests.push(result);
+						return result.p;
+					},
+				}),
+				NullHoverService,
+				new NullLogService(),
+				'existing',
+				undefined,
+				undefined,
+				(source, message) => {
+					if (source === 'customizationsError') {
+						messages.push(message);
+					}
+				},
+			));
+			selection.updateTarget({ kind: 'quickChat', providerId: 'host', sessionTypeId: 'copilotcli' });
+			void requests[0].error(new Error('Bundling failed'));
+			await timeout(0);
+			const failed = {
+				notification: messages.at(-1) && { severity: messages.at(-1)!.severity, text: messages.at(-1)!.text, action: messages.at(-1)!.action?.label },
+				summary: container.querySelector('.automation-advanced-summary')?.textContent,
+				section: container.querySelector('.automation-customizations')?.textContent,
+				rows: container.querySelectorAll('.automation-customization-row').length,
+				selected: selection.getSelectedIds(),
+			};
+			messages.at(-1)!.action!.run();
+			void requests[1].complete([{ id: 'plugin', label: 'Plugin', selected: true, outdated: false }]);
+			await timeout(0);
+			assert.deepStrictEqual({
+				failed,
+				retried: { notification: messages.at(-1), rows: container.querySelectorAll('.automation-customization-row').length, selected: selection.getSelectedIds() },
+			}, {
+				failed: {
+					notification: { severity: 'error', text: 'Customizations couldn\'t be loaded. Saving keeps the customizations this automation already uses.', action: 'Retry' },
+					summary: 'Not loaded',
+					section: 'CustomizationsNot loaded',
+					rows: 0,
+					selected: undefined,
+				},
+				retried: { notification: undefined, rows: 1, selected: ['plugin'] },
+			});
+		});
+
+		test('a failed load says saving keeps the saved customizations unless the host, harness or folder changes', async () => {
+			const requests: DeferredPromise<readonly IAutomationCustomizationChoice[] | undefined>[] = [];
+			const messages: (IAutomationDialogMessage | undefined)[] = [];
+			const workspace = (isolation: AutomationWorkspaceIsolation, folderUri = FOLDER, sessionTypeId = 'copilotcli'): AutomationTarget => ({ kind: 'workspace', folderUri, providerId: 'host', sessionTypeId, isolation });
+			let saved = workspace({ kind: 'default' });
+			const selection = disposables.add(new AutomationCustomizationSelection(
+				DOM.$('div'),
+				upcastPartial<IAutomationService>({
+					getAutomation: id => id === 'existing' ? upcastPartial<IAutomationDescriptor>({ id, target: saved }) : undefined,
+					getCustomizationChoices: async () => {
+						const result = new DeferredPromise<readonly IAutomationCustomizationChoice[] | undefined>();
+						requests.push(result);
+						return result.p;
+					},
+				}),
+				NullHoverService,
+				new NullLogService(),
+				'existing',
+				undefined,
+				undefined,
+				(source, message) => {
+					if (source === 'customizationsError') {
+						messages.push(message);
+					}
+				},
+			));
+			const failedLoad = async (target: AutomationTarget) => {
+				selection.updateTarget(target);
+				void requests.at(-1)!.error(new Error('Bundling failed'));
+				await timeout(0);
+				return messages.at(-1)?.text;
+			};
+			const keeps = 'Customizations couldn\'t be loaded. Saving keeps the customizations this automation already uses.';
+			const usesAll = 'Customizations couldn\'t be loaded. Saving includes every enabled customization.';
+			// Isolation and branch still reload the choices, but a save without a selection keeps the saved one, as in the provider.
+			const results = {
+				saved: await failedLoad(workspace({ kind: 'default' })),
+				worktree: await failedLoad(workspace({ kind: 'worktree', branch: 'feature' })),
+				branch: await failedLoad(workspace({ kind: 'worktree', branch: 'release' })),
+				folderIsolation: await failedLoad(workspace({ kind: 'folder' })),
+				otherFolder: await failedLoad(workspace({ kind: 'default' }, URI.file('/other'))),
+				otherHarness: await failedLoad(workspace({ kind: 'default' }, FOLDER, 'claude')),
+			};
+			// The saved definition decides, not the form's first target: one saved without a harness is captured again once a harness is named.
+			saved = { kind: 'workspace', folderUri: FOLDER, providerId: 'host', isolation: { kind: 'default' } };
+			assert.deepStrictEqual({ ...results, savedWithoutHarness: await failedLoad(workspace({ kind: 'default' })), requests: requests.length }, {
+				saved: keeps, worktree: keeps, branch: keeps, folderIsolation: keeps, otherFolder: usesAll, otherHarness: usesAll, savedWithoutHarness: usesAll, requests: 7,
+			});
+		});
+
+		test('without the Automations modal, a failed load hides the customizations as before', async () => {
+			const container = DOM.$('div');
+			const selection = disposables.add(new AutomationCustomizationSelection(
+				container,
+				upcastPartial<IAutomationService>({ getCustomizationChoices: async () => { throw new Error('Bundling failed'); } }),
+				NullHoverService,
+				new NullLogService(),
+				'existing',
+				undefined,
+				undefined,
+				undefined,
+				() => false,
+			));
+			selection.updateTarget({ kind: 'quickChat', providerId: 'host', sessionTypeId: 'copilotcli' });
+			await timeout(0);
+			assert.deepStrictEqual({
+				section: container.querySelector<HTMLElement>('.automation-advanced')?.style.display,
+				customizations: container.querySelector<HTMLElement>('.automation-customizations')?.style.display,
+				notLoaded: container.textContent?.includes('Not loaded'),
+				selected: selection.getSelectedIds(),
+			}, { section: 'none', customizations: 'none', notLoaded: false, selected: undefined });
 		});
 	});
 
@@ -3759,6 +3997,25 @@ suite('Automation dialog layout', () => {
 			valid: { value: '*/2 * * * *', invalid: 'false', error: '', borderError: false },
 			prevented: true, hidden: true, restored: '*/2 * * * *',
 		});
+	});
+
+	test('inline keyboard navigation leaves keys from outside the form alone', () => {
+		const host = DOM.append(DOM.getActiveDocument().body, DOM.$('div'));
+		disposables.add(toDisposable(() => host.remove()));
+		const outside = DOM.append(host, DOM.$<HTMLButtonElement>('button'));
+		const form = DOM.append(host, DOM.$('div'));
+		const first = DOM.append(form, DOM.$<HTMLButtonElement>('button'));
+		const last = DOM.append(form, DOM.$<HTMLButtonElement>('button'));
+		disposables.add(registerAutomationDialogKeyboardNavigation(DOM.getWindow(form), () => [first, last], () => false, undefined, undefined, target => form.contains(target)));
+		outside.focus();
+		const fromOutside = dispatchKey(outside, 'keydown', 'Tab');
+		last.focus();
+		const fromInside = dispatchKey(last, 'keydown', 'Tab');
+		assert.deepStrictEqual({
+			outsideHandled: fromOutside.defaultPrevented,
+			insideHandled: fromInside.defaultPrevented,
+			wrappedToFirst: DOM.getActiveElement() === first,
+		}, { outsideHandled: false, insideHandled: true, wrappedToFirst: true });
 	});
 
 	test('editing honors Update without create capability and reacts when update authority is lost', () => {

@@ -27,7 +27,9 @@ import { Codicon } from '../../../../../base/common/codicons.js';
 import { ResolvedKeybinding } from '../../../../../base/common/keybindings.js';
 import { Emitter, Event } from '../../../../../base/common/event.js';
 import { getErrorMessage } from '../../../../../base/common/errors.js';
+import { Schemas } from '../../../../../base/common/network.js';
 import { constObservable, IObservable, ITransaction, observableValue, transaction } from '../../../../../base/common/observable.js';
+import { isWeb } from '../../../../../base/common/platform.js';
 import { ExtUri } from '../../../../../base/common/resources.js';
 import { DisposableStore, IDisposable, toDisposable } from '../../../../../base/common/lifecycle.js';
 import { URI } from '../../../../../base/common/uri.js';
@@ -59,6 +61,7 @@ import { ITelemetryService } from '../../../../../platform/telemetry/common/tele
 import { IUriIdentityService } from '../../../../../platform/uriIdentity/common/uriIdentity.js';
 import { IAutomationDescriptor, IAutomationRun, IAutomationSchedule, AutomationTarget } from '../../../../../workbench/contrib/chat/common/automations/automation.js';
 import { IAutomationDialogResult, IAutomationDialogService, IShowAutomationDialogOptions } from '../../../../../workbench/contrib/chat/common/automations/automationDialogService.js';
+import { parseAutomationBlueprint } from '../../../../../workbench/contrib/chat/common/automations/automationBlueprint.js';
 import { automationScheduleToLocal, DAYS_OF_WEEK } from '../../../../../workbench/contrib/chat/common/automations/schedule.js';
 import { CHAT_AUTOMATIONS_ENABLED_SETTING, CHAT_CLOUD_AUTOMATIONS_ENABLED_SETTING, ChatAutomationsEnabledContext } from '../../../../../workbench/contrib/chat/common/automations/automationsEnabled.js';
 import { IAutomationRunDispatch, IAutomationRunner, IAutomationRunOperation } from '../../../../../workbench/contrib/chat/common/automations/automationRunner.js';
@@ -70,6 +73,9 @@ import { onboardingScenarioRegistry } from '../../../../../workbench/contrib/onb
 import { OnboardingOutcome } from '../../../../../workbench/contrib/onboarding/common/onboardingScenario.js';
 import { IOnboardingScenarioService } from '../../../../../workbench/contrib/onboarding/common/onboardingScenarioService.js';
 import { ICustomViewDescriptor, ICustomViewService } from '../../../../../workbench/contrib/sessions/browser/customView.js';
+import { AUTOMATIONS_CUSTOM_VIEW_ID } from '../../../../../workbench/contrib/sessions/browser/automationsConstants.js';
+import { takeAutomationCatalogueRefreshHandOff } from '../../../automations/browser/automationCommands.js';
+import { ChatAIDisabledSettingId } from '../../../../../platform/chat/common/chatSettings.js';
 import { IAgentWorkbenchLayoutService } from '../../../../browser/workbench.js';
 import { ISessionsService } from '../../../../../workbench/contrib/sessions/browser/sessionsService.js';
 import { IChat, ISession, SessionStatus, SessionTypeAuthRequirement } from '../../../../../workbench/services/sessions/common/session.js';
@@ -89,11 +95,15 @@ import { AutomationsCardsWidget, AutomationsCustomViewContribution, SEEN_PLUGIN_
 import { MobileAutomationsView } from '../../../mobile/browser/mobileAutomationsView.js';
 import { IQuickInputService } from '../../../../../platform/quickinput/common/quickInput.js';
 import { AUTOMATIONS_TOUR_ID, createAutomationsTour } from '../../../onboardingTours/browser/tours/automationsTour.js';
-import { AUTOMATIONS_MODAL_SETTING, AutomationsEditorInput } from '../../../automations/browser/automationsEditorInput.js';
+import { AutomationsEditorInput } from '../../../automations/browser/automationsEditorInput.js';
+import { AUTOMATIONS_MODAL_SETTING } from '../../../automations/common/automationsSettings.js';
 import { IEditorService } from '../../../../../workbench/services/editor/common/editorService.js';
 import { Parts } from '../../../../../workbench/services/layout/browser/layoutService.js';
 import { EditorInputCapabilities } from '../../../../../workbench/common/editor.js';
-import { workbenchInstantiationService } from '../../../../../workbench/test/browser/workbenchTestServices.js';
+import { workbenchInstantiationService, TestPathService } from '../../../../../workbench/test/browser/workbenchTestServices.js';
+import { IPathService } from '../../../../../workbench/services/path/common/pathService.js';
+import { IHistoryService } from '../../../../../workbench/services/history/common/history.js';
+import { TestHistoryService } from '../../../../../workbench/test/common/workbenchTestServices.js';
 import { ISessionsListModelService } from '../../../../../workbench/contrib/sessions/browser/sessionsListModelService.js';
 import { ISessionsProvidersService } from '../../../../../workbench/contrib/sessions/browser/sessionsProvidersService.js';
 import { IVoicePlaybackService } from '../../../../../workbench/contrib/chat/common/voicePlaybackService.js';
@@ -4320,6 +4330,140 @@ suite('AutomationsCardsWidget', () => {
 		});
 	});
 
+	test('with the Automations modal, exports to a local file on desktop without waiting on a remote window default, to that default on the web, and cancelling writes nothing', async () => {
+		const writes: { path: string; content: string }[] = [];
+		const defaultPathSchemes: (string | undefined)[] = [];
+		const dialogs: { defaultUri: string | undefined; availableFileSystems: readonly string[] | undefined }[] = [];
+		const choices: (URI | undefined)[] = [undefined, URI.file('/home/me/daily-review.automation.md')];
+		const windowDefault = URI.from({ scheme: 'vscode-vfs', authority: 'github', path: '/microsoft/vscode' });
+		const fileService = new class extends mock<IFileService>() {
+			override async writeFile(resource: URI, buffer: VSBuffer): Promise<IFileStatWithMetadata> {
+				writes.push({ path: resource.path, content: buffer.toString() });
+				return upcastPartial<IFileStatWithMetadata>({ resource });
+			}
+		}();
+		const { configurationService, dialogService, instantiationService } = setup('archive', NullHoverService, fileService);
+		// With chat.automations.modal off, Export uses the window's default folder as it always has (the test above).
+		await configurationService.setUserConfiguration(AUTOMATIONS_MODAL_SETTING, true);
+		instantiationService.stub(IPathService, new TestPathService(URI.file('/home/me')));
+		instantiationService.stub(IFileDialogService, new class extends mock<IFileDialogService>() {
+			override defaultFilePath(scheme?: string): Promise<URI> {
+				defaultPathSchemes.push(scheme);
+				// The window's GitHub repository resolves its default folder over the network, which can take a minute. The
+				// desktop never asks for it; the web can't save on this computer, so it uses that folder once it resolves.
+				return isWeb ? Promise.resolve(windowDefault) : new Promise<URI>(() => { });
+			}
+
+			override async showSaveDialog(options: ISaveDialogOptions): Promise<URI | undefined> {
+				dialogs.push({ defaultUri: options.defaultUri?.toString(), availableFileSystems: options.availableFileSystems });
+				return choices.shift();
+			}
+		}());
+		const command = CommandsRegistry.getCommand('sessions.automations.export');
+		assert.ok(command);
+		await instantiationService.invokeFunction(accessor => command.handler(accessor, automation()));
+		const writesAfterCancel = writes.length;
+		await instantiationService.invokeFunction(accessor => command.handler(accessor, automation()));
+
+		const exported = writes.map(write => {
+			const blueprint = parseAutomationBlueprint(write.content);
+			return { path: write.path, name: blueprint.name, prompt: blueprint.prompt, schedule: blueprint.schedule.interval };
+		});
+		const dialog = isWeb
+			? { defaultUri: 'vscode-vfs://github/microsoft/vscode/daily-review.automation.md', availableFileSystems: undefined }
+			: { defaultUri: 'file:///home/me/daily-review.automation.md', availableFileSystems: [Schemas.file] };
+		assert.deepStrictEqual({ defaultPathSchemes, dialogs, writesAfterCancel, exported, errors: dialogService.errors }, {
+			defaultPathSchemes: isWeb ? [undefined, undefined] : [],
+			dialogs: [dialog, dialog],
+			writesAfterCancel: 0,
+			exported: [{ path: '/home/me/daily-review.automation.md', name: 'Daily review', prompt: 'Review the workspace', schedule: 'hourly' }],
+			errors: [],
+		});
+	});
+
+	(isWeb ? test.skip : test)('with the Automations modal on desktop, suggests the local history folder or the configured local default path without asking the remote', async () => {
+		const dialogs: (string | undefined)[] = [];
+		const fileService = new class extends mock<IFileService>() {
+			override exists(resource: URI): Promise<boolean> {
+				// The window's remote never answers, so checking a configured path there would hang the export.
+				return resource.scheme === Schemas.file ? Promise.resolve(resource.path === '/exports') : new Promise<boolean>(() => { });
+			}
+		}();
+		const { configurationService, dialogService, instantiationService } = setup('archive', NullHoverService, fileService);
+		await configurationService.setUserConfiguration(AUTOMATIONS_MODAL_SETTING, true);
+		await configurationService.setUserConfiguration('files.dialog.defaultPath', '/exports');
+		instantiationService.stub(IPathService, new TestPathService(URI.file('/home/me')));
+		let lastActiveFile: URI | undefined;
+		instantiationService.stub(IHistoryService, new class extends TestHistoryService {
+			override getLastActiveFile(scheme: string): URI | undefined {
+				return scheme === Schemas.file ? lastActiveFile : undefined;
+			}
+		}());
+		instantiationService.stub(IFileDialogService, new class extends mock<IFileDialogService>() {
+			override defaultFilePath(): Promise<URI> {
+				return new Promise<URI>(() => { });
+			}
+
+			override async showSaveDialog(options: ISaveDialogOptions): Promise<URI | undefined> {
+				dialogs.push(options.defaultUri?.toString());
+				return undefined;
+			}
+		}());
+		const command = CommandsRegistry.getCommand('sessions.automations.export');
+		assert.ok(command);
+		const exportAutomation = () => instantiationService.invokeFunction(accessor => command.handler(accessor, automation()));
+		await exportAutomation();
+		lastActiveFile = URI.file('/work/notes/todo.md');
+		await exportAutomation();
+		lastActiveFile = undefined;
+		await configurationService.setUserConfiguration('files.dialog.defaultPath', '/missing');
+		await exportAutomation();
+
+		assert.deepStrictEqual({ dialogs, errors: dialogService.errors }, {
+			dialogs: [
+				'file:///exports/daily-review.automation.md',
+				'file:///work/notes/daily-review.automation.md',
+				'file:///home/me/daily-review.automation.md',
+			],
+			errors: [],
+		});
+	});
+
+	test('with the Automations modal off, exports to the window default folder as main does', async () => {
+		const writes: string[] = [];
+		const defaultPathSchemes: (string | undefined)[] = [];
+		const dialogs: { defaultUri: string | undefined; availableFileSystems: readonly string[] | undefined }[] = [];
+		const windowDefault = URI.from({ scheme: 'vscode-vfs', authority: 'github', path: '/microsoft/vscode' });
+		const fileService = new class extends mock<IFileService>() {
+			override async writeFile(resource: URI): Promise<IFileStatWithMetadata> {
+				writes.push(resource.toString());
+				return upcastPartial<IFileStatWithMetadata>({ resource });
+			}
+		}();
+		const { dialogService, instantiationService } = setup('archive', NullHoverService, fileService);
+		instantiationService.stub(IFileDialogService, new class extends mock<IFileDialogService>() {
+			override async defaultFilePath(scheme?: string): Promise<URI> {
+				defaultPathSchemes.push(scheme);
+				return windowDefault;
+			}
+
+			override async showSaveDialog(options: ISaveDialogOptions): Promise<URI | undefined> {
+				dialogs.push({ defaultUri: options.defaultUri?.toString(), availableFileSystems: options.availableFileSystems });
+				return options.defaultUri;
+			}
+		}());
+		const command = CommandsRegistry.getCommand('sessions.automations.export');
+		assert.ok(command);
+		await instantiationService.invokeFunction(accessor => command.handler(accessor, automation()));
+
+		assert.deepStrictEqual({ defaultPathSchemes, dialogs, writes, errors: dialogService.errors }, {
+			defaultPathSchemes: [undefined],
+			dialogs: [{ defaultUri: 'vscode-vfs://github/microsoft/vscode/daily-review.automation.md', availableFileSystems: undefined }],
+			writes: ['vscode-vfs://github/microsoft/vscode/daily-review.automation.md'],
+			errors: [],
+		});
+	});
+
 	test('imports a dropped Automation blueprint through the same review flow', async () => {
 		const resource = URI.file('/shared/weekly-review.automation.md');
 		const fileService = new class extends mock<IFileService>() {
@@ -8045,6 +8189,54 @@ suite('AutomationsCustomViewContribution — context key', () => {
 		});
 		assert.deepStrictEqual({ before, unregisters: off.unregisters, refreshes: off.automationService.refreshCalls }, {
 			before: [1, 1, 0], unregisters: 1, refreshes: 0,
+		});
+	});
+
+	test('turning the modal on while the cards view shows opens the modal in its place and keeps the catalogue', async () => {
+		const turnOn = async (activeView: string | undefined, aiDisabled = false) => {
+			const calls: string[] = [];
+			const instantiationService = disposables.add(new TestInstantiationService());
+			instantiationService.stub(IAutomationService, new FakeAutomationService());
+			const contextKeyService = new MockContextKeyService();
+			ChatAutomationsEnabledContext.bindTo(contextKeyService).set(true);
+			instantiationService.stub(IContextKeyService, contextKeyService);
+			const configurationService = new TestConfigurationService({ [CHAT_AUTOMATIONS_ENABLED_SETTING]: true, [AUTOMATIONS_MODAL_SETTING]: false, [ChatAIDisabledSettingId]: aiDisabled });
+			instantiationService.stub(IConfigurationService, configurationService);
+			instantiationService.stub(IStorageService, disposables.add(new InMemoryStorageService()));
+			instantiationService.stub(ICustomViewService, new class extends mock<ICustomViewService>() {
+				override readonly activeCustomView = constObservable<ICustomViewDescriptor | undefined>(activeView ? upcastPartial<ICustomViewDescriptor>({ id: activeView }) : undefined);
+				override registerCustomView() { return toDisposable(() => { }); }
+				override hideCustomView() { calls.push('hide'); }
+			}());
+			instantiationService.stub(ICommandService, new class extends mock<ICommandService>() {
+				override async executeCommand<T>(id: string): Promise<T> {
+					// The modal takes the hand-off as it opens, which skips its first refresh.
+					calls.push(takeAutomationCatalogueRefreshHandOff() ? `${id} keeping the catalogue` : id);
+					return undefined as T;
+				}
+			}());
+			instantiationService.stub(IActionViewItemService, new class extends mock<IActionViewItemService>() {
+				override register() { return { dispose() { } }; }
+			}());
+			disposables.add(instantiationService.createInstance(AutomationsCustomViewContribution));
+			await configurationService.setUserConfiguration(AUTOMATIONS_MODAL_SETTING, true);
+			configurationService.onDidChangeConfigurationEmitter.fire({
+				affectsConfiguration: key => key === AUTOMATIONS_MODAL_SETTING,
+				affectedKeys: new Set([AUTOMATIONS_MODAL_SETTING]),
+				change: { keys: [AUTOMATIONS_MODAL_SETTING], overrides: [] },
+				source: ConfigurationTarget.USER,
+			});
+			await timeout(0);
+			return { calls, leftOver: takeAutomationCatalogueRefreshHandOff() };
+		};
+		assert.deepStrictEqual({
+			showing: await turnOn(AUTOMATIONS_CUSTOM_VIEW_ID),
+			elsewhere: await turnOn(undefined),
+			aiDisabled: await turnOn(AUTOMATIONS_CUSTOM_VIEW_ID, true),
+		}, {
+			showing: { calls: ['hide', 'sessionsView.manageAutomations keeping the catalogue'], leftOver: false },
+			elsewhere: { calls: [], leftOver: false },
+			aiDisabled: { calls: ['hide'], leftOver: false },
 		});
 	});
 
