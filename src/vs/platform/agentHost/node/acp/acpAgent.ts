@@ -17,6 +17,7 @@ import { ILogService } from '../../../log/common/log.js';
 import { ACP_AGENT_PROVIDER_PREFIX, type AgentChatMigrationResult, AgentPermissionKind, AgentSession, type AgentSignal, type IActiveClient, type IAgent, type IAgentChatConfigCompletionsParams, type IAgentChatContext, type IAgentChatMetadata, type IAgentChatMetadataOptions, type IAgentChats, type IAgentCreateChatOptions, type IAgentCreateChatResult, type IAgentDescriptor, type IAgentDiscoveredChat, type IAgentModelInfo, type IAgentPermissionResponseContext, type IAgentResolveChatConfigParams, type IAgentToolPendingConfirmationSignal, resolveAgentChatContext } from '../../common/agent.js';
 import { deriveLegacyDefaultChat } from '../../common/agentHostLegacyDefaultChat.js';
 import type { IAgentHostAcpAgentConfig } from '../../common/agentHostSchema.js';
+import { createAgentModelGroupMeta } from '../../common/agentModelSource.js';
 import type { ResolveSessionConfigResult, SessionConfigCompletionsResult } from '../../common/state/protocol/commands.js';
 import type { AgentSelection, MessageAttachment, ModelSelection } from '../../common/state/protocol/state.js';
 import { MessageAttachmentKind, ToolCallStatus, type Customization, type Turn } from '../../common/state/sessionState.js';
@@ -57,6 +58,7 @@ interface IAcpConnection {
 }
 
 interface IAcpChatState {
+	defaultModelId?: string;
 	readonly anchors: Map<string, string>;
 	readonly chat: URI;
 	readonly sessionId: string;
@@ -70,6 +72,7 @@ interface IAcpChatState {
 }
 
 interface IAcpChatProviderData {
+	readonly defaultModelId?: string;
 	readonly anchors?: Record<string, string>;
 	readonly sessionId: string;
 	readonly cwd: string;
@@ -131,6 +134,11 @@ export class AcpAgent extends Disposable implements IAgent {
 		this.id = acpProviderId(_config);
 		this._models = observableValue<readonly IAgentModelInfo[]>(this, [defaultModel(this.id)]);
 		this.models = this._models;
+		// The new-chat picker needs a catalog even when external history discovery is off.
+		// Initialize the configured CLI without listing or creating any conversations.
+		if (basename(_config.command) === 'opencode' && _config.args?.length === 1 && _config.args[0] === 'acp') {
+			void this._getConnection().catch(error => this._logService.warn(`[ACP:${this.id}] Catalog startup failed`, error));
+		}
 	}
 
 	getDescriptor(): IAgentDescriptor {
@@ -194,6 +202,14 @@ export class AcpAgent extends Disposable implements IAgent {
 				&& initialize.agentCapabilities?.sessionCapabilities?.fork && this._config.args?.length === 1 && this._config.args[0] === 'acp';
 			this._openCode = isOpenCode ? new OpenCodeSessions(this._config) : undefined;
 			connection = { client, initialize, disposables };
+			if (this._openCode) {
+				try {
+					const ids = await this._openCode.modelIds();
+					this._models.set([defaultModel(this.id), ...ids.map(id => ({ id, name: id, provider: this.id, supportsVision: false, _meta: createAgentModelGroupMeta(this.id) }))], undefined);
+				} catch (error) {
+					this._logService.warn(`[ACP:${this.id}] Model discovery unavailable; using the session catalog`, error);
+				}
+			}
 			// The host reads descriptors when the model catalog changes.
 			this._models.set([...this._models.get()], undefined);
 			return connection;
@@ -339,6 +355,7 @@ export class AcpAgent extends Disposable implements IAgent {
 			recovered = true;
 		}
 		const state = this._track(chat, data.sessionId, data.cwd, undefined, new Map(Object.entries(data.anchors ?? {})));
+		state.defaultModelId = data.defaultModelId;
 		try {
 			await this._ensureBound(state);
 		} catch (error) {
@@ -442,7 +459,7 @@ export class AcpAgent extends Disposable implements IAgent {
 	// #endregion
 
 	private _providerData(state: IAcpChatState): string {
-		return JSON.stringify({ sessionId: state.sessionId, cwd: state.cwd, anchors: state.anchors.size ? Object.fromEntries(state.anchors) : undefined });
+		return JSON.stringify({ sessionId: state.sessionId, cwd: state.cwd, defaultModelId: state.defaultModelId, anchors: state.anchors.size ? Object.fromEntries(state.anchors) : undefined });
 	}
 
 	private _track(chat: URI, sessionId: string, cwd: string, connection: IAcpConnection | undefined, anchors: Map<string, string>): IAcpChatState {
@@ -504,13 +521,19 @@ export class AcpAgent extends Disposable implements IAgent {
 
 	private async _changeModel(chat: URI, model: ModelSelection): Promise<void> {
 		const state = this._requireChat(chat);
+		const connection = await this._ensureBound(state);
 		const option = state.configOptions.find(o => o.category === 'model');
-		if (!option || option.currentValue === model.id || !modelsFromConfigOptions(this.id, [option]).some(m => m.id === model.id)) {
-			// The agent default, or a model this session does not offer: keep the agent's choice.
+		const id = model.id === ACP_DEFAULT_MODEL_ID ? (this._openCode ? state.defaultModelId : undefined) : model.id;
+		if (!id || option?.currentValue === id) {
 			return;
 		}
-		const connection = await this._ensureBound(state);
-		const result = await connection.client.request('session/set_config_option', { sessionId: state.sessionId, configId: option.id, value: model.id });
+		if (!option || !modelsFromConfigOptions(this.id, [option]).some(m => m.id === id)) {
+			if (this._openCode) {
+				throw new Error(`${this._displayName} does not offer model "${id}" for this session.`);
+			}
+			return;
+		}
+		const result = await connection.client.request('session/set_config_option', { sessionId: state.sessionId, configId: option.id, value: id });
 		this._applySetup(state, { configOptions: result.configOptions });
 	}
 
@@ -525,6 +548,10 @@ export class AcpAgent extends Disposable implements IAgent {
 	private _applySetup(state: IAcpChatState, setup: IAcpSessionSetup | null | undefined): void {
 		if (setup?.configOptions) {
 			state.configOptions = setup.configOptions;
+			const current = setup.configOptions.find(option => option.category === 'model')?.currentValue;
+			if (!state.defaultModelId && typeof current === 'string') {
+				state.defaultModelId = current;
+			}
 			const models = modelsFromConfigOptions(this.id, setup.configOptions);
 			if (models.length) {
 				this._models.set([defaultModel(this.id), ...models], undefined);
@@ -700,7 +727,12 @@ function parseProviderData(providerData: string | undefined): IAcpChatProviderDa
 	}
 	try {
 		const data = JSON.parse(providerData) as Partial<IAcpChatProviderData>;
-		return typeof data.sessionId === 'string' && typeof data.cwd === 'string' ? { sessionId: data.sessionId, cwd: data.cwd, anchors: data.anchors } : undefined;
+		if (typeof data?.sessionId !== 'string' || typeof data.cwd !== 'string') {
+			return undefined;
+		}
+		const anchors = data.anchors && typeof data.anchors === 'object' && !Array.isArray(data.anchors)
+			? Object.fromEntries(Object.entries(data.anchors).filter(([, id]) => typeof id === 'string')) : undefined;
+		return { sessionId: data.sessionId, cwd: data.cwd, anchors, defaultModelId: typeof data.defaultModelId === 'string' ? data.defaultModelId : undefined };
 	} catch {
 		return undefined;
 	}
@@ -730,7 +762,7 @@ export function modelsFromConfigOptions(provider: string, options: readonly IAcp
 	for (const entry of option?.options ?? []) {
 		const choices = hasKey(entry, { options: true }) ? entry.options : [entry];
 		for (const choice of choices) {
-			models.push({ provider, id: choice.value, name: choice.name, supportsVision: false });
+			models.push({ provider, id: choice.value, name: choice.name, supportsVision: false, ...(choice.value.includes('/') ? { _meta: createAgentModelGroupMeta(provider) } : {}) });
 		}
 	}
 	return models;

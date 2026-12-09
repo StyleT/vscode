@@ -22,6 +22,11 @@ const exec = promisify(execFile);
 export class OpenCodeSessions {
 	constructor(private readonly config: IAgentHostAcpAgentConfig) { }
 
+	async modelIds(): Promise<readonly string[]> {
+		const { stdout } = await exec(this.config.command, ['models', '--standalone'], { env: { ...process.env, ...this.config.env }, timeout: 15_000 });
+		return stdout.split(/\r?\n/).map(line => line.trim()).filter(id => id.includes('/'));
+	}
+
 	private async request<T>(cwd: string, sessionId: string, operation: string, args: string[]): Promise<T> {
 		const { stdout } = await exec(this.config.command, ['api', '--standalone', operation, '--param', 'sessionID=' + sessionId, ...args], {
 			cwd, env: { ...process.env, ...this.config.env }, timeout: 30_000, maxBuffer: 32 * 1024 * 1024,
