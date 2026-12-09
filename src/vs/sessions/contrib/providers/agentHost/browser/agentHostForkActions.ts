@@ -24,17 +24,11 @@ import { ISessionsManagementService } from '../../../../../workbench/contrib/ses
 import type { IForkChatOptions } from '../../../../../workbench/contrib/sessions/common/sessionsProvider.js';
 
 class AgentHostForkConversationAction extends ForkConversationAction {
-	async forkFromResponse(accessor: ServicesAccessor, item: unknown): Promise<void> {
-		if (!isResponseVM(item)) {
-			return;
-		}
-		const canOpen = this._captureForkNavigation(accessor);
-		if (!await this._tryForkAsChat(accessor.get(IInstantiationService), item.sessionResource, undefined, undefined, canOpen, item.requestId)) {
-			throw new Error(localize('forkFromResponse.unsupported', "This session cannot fork from the selected response."));
-		}
+	protected override _captureForkNavigation(accessor: ServicesAccessor): () => boolean {
+		return AgentHostForkConversationAction.captureForkNavigation(accessor);
 	}
 
-	protected override _captureForkNavigation(accessor: ServicesAccessor): () => boolean {
+	static captureForkNavigation(accessor: ServicesAccessor): () => boolean {
 		const sessionsService = accessor.get(ISessionsService);
 		const focusedSessionHostService = accessor.get(IFocusedSessionHostService);
 		const navigationRequest = sessionsService.navigationRequest.get();
@@ -48,7 +42,11 @@ class AgentHostForkConversationAction extends ForkConversationAction {
 			&& focusedHost.chat.get() === activeChat;
 	}
 
-	protected override async _tryForkAsChat(instantiationService: IInstantiationService, sourceSessionResource: URI, request: IChatSessionRequestHistoryItem | undefined, options?: IForkConversationOptions, canOpenFork: () => boolean = () => true, responseTurnId?: string): Promise<boolean> {
+	protected override _tryForkAsChat(instantiationService: IInstantiationService, sourceSessionResource: URI, request: IChatSessionRequestHistoryItem | undefined, options?: IForkConversationOptions, canOpenFork: () => boolean = () => true): Promise<boolean> {
+		return AgentHostForkConversationAction.tryForkAsChat(instantiationService, sourceSessionResource, request, options, canOpenFork);
+	}
+
+	static async tryForkAsChat(instantiationService: IInstantiationService, sourceSessionResource: URI, request: IChatSessionRequestHistoryItem | undefined, options?: IForkConversationOptions, canOpenFork: () => boolean = () => true, responseTurnId?: string): Promise<boolean> {
 		return instantiationService.invokeFunction(async accessor => {
 			const sessionsManagementService = accessor.get(ISessionsManagementService);
 			const sessionsService = accessor.get(ISessionsService);
@@ -179,8 +177,13 @@ registerAction2(class extends Action2 {
 		});
 	}
 
-	run(accessor: ServicesAccessor, item: unknown): Promise<void> {
-		const log = accessor.get(ILogService);
-		return new AgentHostForkConversationAction().forkFromResponse(accessor, item).catch(error => { log.error("Fork from Here failed", error); throw error; });
+	async run(accessor: ServicesAccessor, item: unknown): Promise<void> {
+		if (!isResponseVM(item)) {
+			return;
+		}
+		const canOpen = AgentHostForkConversationAction.captureForkNavigation(accessor);
+		if (!await AgentHostForkConversationAction.tryForkAsChat(accessor.get(IInstantiationService), item.sessionResource, undefined, undefined, canOpen, item.requestId)) {
+			throw new Error(localize('forkFromResponse.unsupported', "This session cannot fork from the selected response."));
+		}
 	}
 });
