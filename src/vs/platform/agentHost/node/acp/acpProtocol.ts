@@ -31,6 +31,7 @@ export interface IAcpClientCapabilities {
 }
 
 export interface IAcpSessionCapabilities {
+	readonly fork?: object | null;
 	/** Presence (`{}`) means `session/list` is supported. */
 	readonly list?: object | null;
 	/** Presence (`{}`) means `session/resume` is supported. */
