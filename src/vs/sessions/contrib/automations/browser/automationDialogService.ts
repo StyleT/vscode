@@ -22,13 +22,14 @@ import { IInstantiationService } from '../../../../platform/instantiation/common
 import { IHoverService } from '../../../../platform/hover/browser/hover.js';
 import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
+import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
 import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
 import { IWorkspaceTrustRequestService } from '../../../../platform/workspace/common/workspaceTrust.js';
 import { getAutomationAfterDate } from '../../../../platform/agentHost/common/automationDisableConditions.js';
 import { AutomationDisableConditionKind } from '../../../../platform/agentHost/common/state/protocol/channels-automation/state.js';
 import { defaultButtonStyles, defaultProgressBarStyles } from '../../../../platform/theme/browser/defaultStyles.js';
-import { IAutomationSchedule } from '../../../../workbench/contrib/chat/common/automations/automation.js';
+import { IAutomationDescriptor, IAutomationSchedule } from '../../../../workbench/contrib/chat/common/automations/automation.js';
 import { automationScheduleToLocal, automationScheduleToUTC } from '../../../../workbench/contrib/chat/common/automations/schedule.js';
 import { IAutomationDialogResult, IAutomationDialogService, IShowAutomationDialogOptions } from '../../../../workbench/contrib/chat/common/automations/automationDialogService.js';
 import { AutomationRepositoryOwnershipUnavailableError, IAutomationService, ICreateAutomationOptions, IUpdateAutomationOptions } from '../../../../workbench/contrib/chat/common/automations/automationService.js';
@@ -84,6 +85,8 @@ export interface IAutomationDialogInlineSlot {
 export interface IAutomationDialogInlineForm {
 	/** Closes the form without saving unless a save is committing, and returns whether it closed. */
 	tryClose(): boolean;
+	/** The automation a create added, once its save has committed. */
+	readonly created: IAutomationDescriptor | undefined;
 }
 
 /** A surface, such as the Automations modal, that shows the form while it is open. */
@@ -198,6 +201,7 @@ export abstract class AutomationDialogService implements IAutomationDialogServic
 		@IHoverService private readonly hoverService: IHoverService,
 		@IQuickInputService private readonly quickInputService: IQuickInputService,
 		@IChatViewFactory private readonly chatViewFactory: IChatViewFactory,
+		@INotificationService private readonly notificationService: INotificationService,
 	) { }
 
 	/** Creates and shows the surface that hosts the form. */
@@ -354,11 +358,13 @@ export abstract class AutomationDialogService implements IAutomationDialogServic
 		const title = isEdit
 			? localize('automation.dialog.editTitle', "Edit automation")
 			: localize('automation.dialog.createTitle', "New automation");
+		let created: IAutomationDescriptor | undefined;
 		const inline = inlineHost?.acquire(title, {
 			tryClose: () => {
 				closeDialog(undefined);
 				return completion.isSettled;
 			},
+			get created() { return created; },
 		});
 		if (inline === 'busy') {
 			disposables.dispose();
@@ -503,7 +509,10 @@ export abstract class AutomationDialogService implements IAutomationDialogServic
 						}
 						surface.setCommitting(true);
 						surface.element.focus();
-						await options.commit(result);
+						const committed = await options.commit(result);
+						if (result.kind === 'create' && committed) {
+							created = committed;
+						}
 						commitInProgress = false;
 					}
 					shouldClose = true;
@@ -519,8 +528,13 @@ export abstract class AutomationDialogService implements IAutomationDialogServic
 					if (!isEdit && state.ownership === 'repository' && error instanceof AutomationRepositoryOwnershipUnavailableError) {
 						setOwnership('user');
 					}
-					showSaveError(message);
-					shouldFocusError = true;
+					if (commitInProgress && inline?.token.isCancellationRequested) {
+						// The surface closed while the save committed, so the form can't show the error.
+						this.notificationService.error(localize('automation.dialog.saveFailedAfterClose', "Automation '{0}' wasn't saved. {1}", state.name.trim(), message));
+					} else {
+						showSaveError(message);
+						shouldFocusError = true;
+					}
 				}
 			} finally {
 				if (saveCancellation.value === cancellation) {

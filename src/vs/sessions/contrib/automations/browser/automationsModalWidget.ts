@@ -171,7 +171,7 @@ export class AutomationsModalWidget extends Disposable {
 	private readonly promptRender = this._register(new DisposableStore());
 	/** The automation whose details last rendered, so opening another one starts with its prompt collapsed. */
 	private detailsFor: string | undefined;
-	private pendingCreation: { readonly knownIds: ReadonlySet<string>; readonly until: number } | undefined;
+	private pendingCreation: { readonly id: string; readonly until: number } | undefined;
 	private readonly scopedContext: IContextKeyService;
 	private readonly history = this._register(new MutableDisposable<AutomationsModalHistory>());
 	private readonly scopedInstantiationService: IInstantiationService;
@@ -697,13 +697,14 @@ export class AutomationsModalWidget extends Disposable {
 				},
 				commit: async result => {
 					if (result.kind === 'create') {
-						await withAutomationDialogPersistenceTelemetry(telemetryService, 'create', () =>
+						return withAutomationDialogPersistenceTelemetry(telemetryService, 'create', () =>
 							this.automationService.createAutomation(result.value, () => {
 								if (this.configurationService.getValue<boolean>(CHAT_AUTOMATIONS_ENABLED_SETTING) !== true) {
 									throw new Error(localize('automations.modal.disabledBeforeSave', "Automations were disabled before the change could be saved."));
 								}
 							}));
 					}
+					return undefined;
 				},
 			});
 		} catch (error) {
@@ -716,7 +717,7 @@ export class AutomationsModalWidget extends Disposable {
 		if (!this.pendingCreation || this.widget.hasForm) {
 			return;
 		}
-		const created = this.allRows.find(row => !this.pendingCreation!.knownIds.has(row.automation.id));
+		const created = this.allRows.find(row => row.automation.id === this.pendingCreation!.id);
 		if (created) {
 			this.pendingCreation = undefined;
 			this.revealCreated(created.automation);
@@ -1307,7 +1308,6 @@ export class AutomationsModalWidget extends Disposable {
 		if (this.inlineForm && !this.inlineForm.tryClose()) {
 			return 'busy';
 		}
-		const knownIds = new Set(this.allRows.map(row => row.automation.id));
 		const slot = this.widget.openForm(title, {
 			// The form closes as it answers, so no save starts committing before the widget cancels it.
 			canClose: async () => form.tryClose(),
@@ -1315,8 +1315,9 @@ export class AutomationsModalWidget extends Disposable {
 				if (this.inlineForm === form) {
 					this.inlineForm = undefined;
 				}
-				if (saved) {
-					this.pendingCreation = { knownIds, until: Date.now() + 15_000 };
+				// A create reveals the automation it added; an edit leaves the page as it is.
+				if (saved && form.created) {
+					this.pendingCreation = { id: form.created.id, until: Date.now() + 15_000 };
 				}
 				this.revealPendingCreation();
 			},

@@ -87,6 +87,8 @@ import { AutomationIsolationModel } from '../../common/isolationGroupModel.js';
 import { SessionHostKind } from '../../../../../workbench/services/sessions/browser/sessionHost.js';
 import { stubSessionHosts } from '../../../../../workbench/contrib/sessions/test/browser/sessionHostTestUtils.js';
 import { createTestActiveSession } from '../../../../test/browser/sessionViewTestUtils.js';
+import { INotification, INotificationHandle, INotificationService } from '../../../../../platform/notification/common/notification.js';
+import { TestNotificationService } from '../../../../../platform/notification/test/common/testNotificationService.js';
 
 const FOLDER = URI.file('/workspace');
 const REPOSITORY = URI.from({ scheme: GITHUB_REMOTE_FILE_SCHEME, authority: 'github', path: '/owner/private/HEAD' });
@@ -126,6 +128,13 @@ suite('Automation dialog creation', () => {
 		}, disposables);
 		const { sessionHostService } = stubSessionHosts(instantiationService, disposables);
 		instantiationService.stub(ICommandService, new class extends mock<ICommandService>() { });
+		const notifications: string[] = [];
+		instantiationService.stub(INotificationService, new class extends TestNotificationService {
+			override notify(notification: INotification): INotificationHandle {
+				notifications.push(String(notification.message));
+				return super.notify(notification);
+			}
+		}());
 		instantiationService.stub(IChatViewFactory, { inputEditorOptions });
 		instantiationService.stub(IMenuService, disposables.add(instantiationService.createInstance(MenuService)));
 		const actionWidgetService = new RecordingActionWidgetService();
@@ -273,7 +282,7 @@ suite('Automation dialog creation', () => {
 		disposables.add(toDisposable(() => cancelButton.click()));
 		const nameInput = container.querySelector<HTMLInputElement>('.automation-form-input-host input')!;
 		return {
-			result, saveButton, cancelButton, nameInput, container, providers, actionWidgetService, sessionHostService, quickInputService,
+			result, saveButton, cancelButton, nameInput, container, providers, actionWidgetService, sessionHostService, quickInputService, notifications,
 			getInputEditorOptions: () => inputCreations.flatMap(spy => spy.getCalls())
 				.filter(call => call.args[0] === ChatInputPart)
 				.map(call => (call.args[2] as IChatInputPartOptions).inputEditorOptions),
@@ -2861,6 +2870,7 @@ suite('Automation dialog creation', () => {
 		const contextKeyService = disposables.add(new ContextKeyService(new TestConfigurationService()));
 		const forms: IAutomationDialogInlineForm[] = [];
 		const closed: boolean[] = [];
+		const cancellations: CancellationTokenSource[] = [];
 		disposables.add(setAutomationDialogInlineHost({
 			acquire: (_title, form) => {
 				if (forms.length > closed.length && !forms.at(-1)!.tryClose()) {
@@ -2868,10 +2878,13 @@ suite('Automation dialog creation', () => {
 				}
 				forms.push(form);
 				const cancellation = new CancellationTokenSource();
+				cancellations.push(cancellation);
 				return { container: host, contextKeyService, token: cancellation.token, done: saved => { closed.push(saved); cancellation.dispose(); } };
 			},
 		}));
-		return { forms, closed };
+		/** Closes the surface, as when the modal goes away, which cancels the form's token. */
+		const closeSurface = () => cancellations.at(-1)!.cancel();
+		return { forms, closed, closeSurface };
 	}
 
 	test('an inline form can\'t be dismissed or replaced while its save commits, and keeps a failed save', async () => {
@@ -2904,6 +2917,49 @@ suite('Automation dialog creation', () => {
 			dismissed: false, replacement: undefined, standalone: false, forms: 1,
 			failed: { open: true, error: 'Save failed', name: 'Nightly review', save: 'Create' },
 			closedAfterFailure: true, result: undefined, closed: [false],
+		});
+	});
+
+	test('an inline form whose surface closes while its save commits reports a failed save in a notification', async () => {
+		const inline = registerInlineHost();
+		const started = new DeferredPromise<void>();
+		const committed = new DeferredPromise<void>();
+		const dialog = openDialog({
+			commit: async () => {
+				void started.complete();
+				await committed.p;
+			},
+		});
+		dialog.setPrompt('Review changes');
+		dialog.setName('Nightly review');
+		dialog.saveButton.click();
+		await started.p;
+		inline.closeSurface();
+		void committed.error(new Error('Save failed'));
+		assert.deepStrictEqual({ result: await dialog.result, notifications: dialog.notifications, closed: inline.closed }, {
+			result: undefined, notifications: [`Automation 'Nightly review' wasn't saved. Save failed`], closed: [false],
+		});
+	});
+
+	test('an inline form reports the automation its create added, and an edit reports none', async () => {
+		const inline = registerInlineHost();
+		const added = upcastPartial<IAutomationDescriptor>({ id: 'added', name: 'Nightly review' });
+		const create = openDialog({ commit: async () => added });
+		create.setPrompt('Review changes');
+		create.setName('Nightly review');
+		create.saveButton.click();
+		const createResult = await create.result;
+		const existing: IAutomationDescriptor = {
+			id: 'cloud-existing', name: 'Review', prompt: 'Review changes', enabled: false, createdAt: '', updatedAt: '',
+			target: { kind: 'workspace', folderUri: REPOSITORY, providerId: 'cloud', sessionTypeId: 'cloud-agent', isolation: { kind: 'default' } },
+			schedule: { interval: 'weekly', scheduleHour: 15, scheduleMinute: 30, scheduleDay: 2, timeZone: 'UTC' },
+		};
+		const target = observableValue<IAutomationWorkspaceTarget>('target', { isRepository: true, isPrivateRepository: false, repositoryLabel: 'owner/public' });
+		const edit = openDialog({ existing, commit: async () => existing }, cloudConfiguration(target));
+		edit.saveButton.click();
+		const editResult = await edit.result;
+		assert.deepStrictEqual({ create: createResult?.kind, edit: editResult?.kind, created: inline.forms.map(form => form.created?.id), closed: inline.closed }, {
+			create: 'create', edit: 'update', created: ['added', undefined], closed: [true, true],
 		});
 	});
 

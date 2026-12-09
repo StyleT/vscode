@@ -343,7 +343,9 @@ export async function importAutomationBlueprint(
 							throw new Error(localize('automationsDisabledBeforeImport', "Automations were disabled before the imported automation could be saved."));
 						}
 					}));
+				return automation;
 			}
+			return undefined;
 		},
 	});
 	if (!result || !automation) {
@@ -617,13 +619,14 @@ registerAction2(class NewAutomationAction extends Action2 {
 			...(options?.initialValues && { initialValues: options.initialValues }),
 			commit: async result => {
 				if (result.kind === 'create') {
-					await withAutomationDialogPersistenceTelemetry(telemetryService, 'create', () =>
+					return withAutomationDialogPersistenceTelemetry(telemetryService, 'create', () =>
 						automationService.createAutomation(result.value, () => {
 							if (!isEnabled()) {
 								throw new Error(localize('automationsDisabledBeforeSave', "Automations were disabled before the change could be saved."));
 							}
 						}));
 				}
+				return undefined;
 			},
 		});
 	}
@@ -788,7 +791,9 @@ registerAction2(class DuplicateAutomationAction extends Action2 {
 									throw new Error(localize('automationsDisabledBeforeDuplicate', "Automations were disabled before the duplicate could be saved."));
 								}
 							}));
+						return duplicate;
 					}
+					return undefined;
 				},
 			});
 			if (!result || !duplicate) {
