@@ -62,12 +62,8 @@ export function getAutomationEnablementText(row: AutomationRow): string {
 	return row.enablementReason ? localize('automations.modal.enablementText', "{0}. {1}", row.enabled, row.enablementReason) : row.enabled;
 }
 
-/**
- * What the latest run of an automation did. `nothingToDo` and `needsAttention` are the
- * outcomes the Agent Host will report with run summaries; until then only sample data
- * (`chat.automations.sampleResults`) produces them.
- */
-export type AutomationRunState = 'none' | 'unknown' | 'starting' | 'running' | 'needsInput' | 'succeeded' | 'nothingToDo' | 'failed' | 'needsAttention';
+/** What the latest run of an automation did. */
+export type AutomationRunState = 'none' | 'unknown' | 'starting' | 'running' | 'needsInput' | 'succeeded' | 'failed';
 
 export interface IAutomationRunStatePresentation {
 	readonly icon: ThemeIcon | undefined;
@@ -82,9 +78,7 @@ export function getAutomationRunStatePresentation(state: AutomationRunState): IA
 		case 'running': return { icon: Codicon.sessionInProgress, label: localize('automations.modal.state.running', "Running") };
 		case 'needsInput': return { icon: Codicon.reportQuestion, label: localize('automations.modal.state.needsInput', "Needs input") };
 		case 'succeeded': return { icon: Codicon.passFilled, label: localize('automations.modal.state.succeeded', "Succeeded") };
-		case 'nothingToDo': return { icon: Codicon.circleSlash, label: localize('automations.modal.state.nothingToDo', "Nothing to do") };
 		case 'failed': return { icon: Codicon.error, label: localize('automations.modal.state.failed', "Failed") };
-		case 'needsAttention': return { icon: Codicon.warning, label: localize('automations.modal.state.needsAttention', "Needs attention") };
 	}
 }
 

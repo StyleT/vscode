@@ -25,19 +25,7 @@ import { SessionStatus } from '../../../../../workbench/services/sessions/common
 
 registerAutomationHistoryFixtureMenus();
 
-const sampleResults = {
-	'Bravo daily': {
-		outcome: 'needsAttention',
-		summary: 'Two pull requests need a reviewer before they can merge.',
-		pullRequest: { title: '#4821 Fix flaky triage test', url: 'https://github.com/microsoft/vscode/pull/4821' },
-		preview: { title: 'Docs site preview', url: 'http://localhost:4173/' },
-		media: { title: 'Walkthrough.mp4', path: '/tmp/walkthrough.mp4' },
-		files: { count: 3, additions: 42, deletions: 7 },
-	},
-	'Alpha manual': { outcome: 'nothingToDo', summary: 'No new issues since the last run.' },
-};
-
-async function render(ctx: ComponentFixtureContext, state: 'ready' | 'empty' | 'unavailable' | 'history' | 'results' | 'runs' | 'templates' = 'ready', width = 1100): Promise<void> {
+async function render(ctx: ComponentFixtureContext, state: 'ready' | 'empty' | 'unavailable' | 'history' | 'runs' | 'templates' = 'ready', width = 1100): Promise<void> {
 	ctx.container.style.width = `${width}px`;
 	ctx.container.style.height = '560px';
 	const automations = new TableAutomationService();
@@ -56,7 +44,7 @@ async function render(ctx: ComponentFixtureContext, state: 'ready' | 'empty' | '
 			registerWorkbenchServices(reg);
 			reg.define(IContextKeyService, ContextKeyService);
 			reg.define(IMenuService, MenuService);
-			reg.defineInstance(IConfigurationService, new TestConfigurationService({ chat: { automations: { cloud: { enabled: true }, ...(state === 'results' ? { sampleResults } : {}) } } }));
+			reg.defineInstance(IConfigurationService, new TestConfigurationService({ chat: { automations: { cloud: { enabled: true } } } }));
 			reg.define(IListService, ListService);
 			reg.defineInstance(IAutomationService, automations);
 			reg.defineInstance(IRemoteAgentHostService, new TableRemoteService());
@@ -68,7 +56,7 @@ async function render(ctx: ComponentFixtureContext, state: 'ready' | 'empty' | '
 	ChatContextKeys.enabled.bindTo(instantiationService.get(IContextKeyService)).set(true);
 	ChatAutomationsEnabledContext.bindTo(instantiationService.get(IContextKeyService)).set(true);
 	const historyServices = setupModalHistoryServices(instantiationService, ctx.disposableStore);
-	if (state === 'history' || state === 'results' || state === 'runs') {
+	if (state === 'history' || state === 'runs') {
 		const session = createTestSession('Daily review completed', { status: SessionStatus.Completed }).session;
 		const alpha = createTestSession('Checked for new issues', { resourceId: 'alpha-run', status: SessionStatus.Completed }).session;
 		historyServices.sessions.sessions = [session, alpha];
@@ -84,7 +72,7 @@ async function render(ctx: ComponentFixtureContext, state: 'ready' | 'empty' | '
 		ctx.container.querySelector<HTMLElement>('.management-modal-nav-item[data-id="all"]')!.click();
 		widget.layout();
 	}
-	if (state === 'history' || state === 'results') {
+	if (state === 'history') {
 		ctx.container.querySelectorAll<HTMLElement>('.management-modal-collection .monaco-list-row')[1].click();
 		await waitForFixtureDomCondition(ctx.container, () => !!ctx.container.querySelector('.automations-modal-history .session-title'), ctx.disposableStore);
 		widget.layout();
@@ -100,7 +88,6 @@ export default defineThemedFixtureGroup({ path: 'sessions/automations/modal/' },
 	Empty: defineComponentFixture({ render: ctx => render(ctx, 'empty') }),
 	UnavailableProvider: defineComponentFixture({ render: ctx => render(ctx, 'unavailable') }),
 	SelectedHistory: defineComponentFixture({ render: ctx => render(ctx, 'history') }),
-	SampleResults: defineComponentFixture({ render: ctx => render(ctx, 'results') }),
 	RunsPage: defineComponentFixture({ render: ctx => render(ctx, 'runs') }),
 	TemplatesPage: defineComponentFixture({ render: ctx => render(ctx, 'templates') }),
 	NarrowHistory: defineComponentFixture({ render: ctx => render(ctx, 'history', 400) }),

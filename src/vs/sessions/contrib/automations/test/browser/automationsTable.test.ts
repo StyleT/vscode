@@ -49,13 +49,10 @@ import { TestInstantiationService } from '../../../../../platform/instantiation/
 import { AutomationsModalWidget } from '../../browser/automationsModalWidget.js';
 import { AutomationCellRenderer, AutomationRow } from '../../browser/automationsTableRenderers.js';
 import { ManagementModalRowControls } from '../../../../../workbench/browser/managementModal/managementModal.js';
-import { createSampleSessionsManagementService } from '../../browser/automationsModalSampleCatalogue.js';
-import { LOCAL_AGENT_HOST_PROVIDER_ID } from '../../../../../platform/agentHost/common/agentHostConnectionsService.js';
-import { IProviderSessionType, ISessionsManagementService } from '../../../../../workbench/contrib/sessions/common/sessionsManagement.js';
 import { TableAutomationService, TableEnvironmentService, TableExtensionRemoteHostsService, TableRemoteService, TableWslService, tableAutomation, setupModalHistoryServices } from './automationsTableTestUtils.js';
 import { createDragEvent, fileDataTransfer, ProtectedModeDataTransfer } from './automationDragTestUtils.js';
 import { createTestSession } from '../../../sessions/test/browser/sessionsListTestUtils.js';
-import { ISessionType, SessionStatus } from '../../../../../workbench/services/sessions/common/session.js';
+import { SessionStatus } from '../../../../../workbench/services/sessions/common/session.js';
 import { AutomationDisableConditionKind } from '../../../../../platform/agentHost/common/state/protocol/channels-automation/state.js';
 import { SessionItemIsAutomationContext, SessionItemIsInSessionsListContext } from '../../../../../workbench/contrib/sessions/browser/views/sessionsListCommon.js';
 import { SessionIsArchivedContext } from '../../../../../workbench/contrib/sessions/common/contextkeys.js';
@@ -829,8 +826,6 @@ suite('Automations modal table', () => {
 		}));
 		const { openContextMenu, click, commands } = setup();
 		click('Modal Button');
-		// The modal's action runner checks for a sample action first, so the command runs a moment later.
-		await timeout(0);
 		const ids = openContextMenu(0).getActions().map(action => action.id);
 		assert.deepStrictEqual({
 			modalHasAction: ids.includes('test.modalAction'),
@@ -1537,21 +1532,5 @@ suite('Automations modal table', () => {
 		const before = focused();
 		automations.runs.set([], undefined);
 		assert.deepStrictEqual({ before, after: focused() }, { before: 'sessions list', after: 'Session history item' });
-	});
-
-	test('the sample catalogue offers this computer\'s session types on its This Computer as well', () => {
-		const providerType = (providerId: string, id: string): IProviderSessionType => ({ providerId, sessionType: upcastPartial<ISessionType>({ id }) });
-		const sample = createSampleSessionsManagementService(new class extends mock<ISessionsManagementService>() {
-			override getQuickChatSessionTypes(): IProviderSessionType[] { return [providerType(LOCAL_AGENT_HOST_PROVIDER_ID, 'copilotcli'), providerType('remote-host', 'copilotcli')]; }
-			override getSessionTypesForFolder(): IProviderSessionType[] { return [providerType(LOCAL_AGENT_HOST_PROVIDER_ID, 'claude'), providerType('remote-host', 'codex')]; }
-		}());
-		const listed = (types: readonly IProviderSessionType[]) => types.map(candidate => `${candidate.providerId} ${candidate.sessionType.id}`);
-		assert.deepStrictEqual({
-			quickChat: listed(sample.getQuickChatSessionTypes()),
-			folder: listed(sample.getSessionTypesForFolder(URI.file('C:\\workspaces\\sample'))),
-		}, {
-			quickChat: [`${LOCAL_AGENT_HOST_PROVIDER_ID} copilotcli`, 'remote-host copilotcli', 'sample-local copilotcli'],
-			folder: [`${LOCAL_AGENT_HOST_PROVIDER_ID} claude`, 'remote-host codex', 'sample-local claude'],
-		});
 	});
 });

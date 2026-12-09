@@ -96,17 +96,12 @@
 	color: var(--vscode-agentSessionNeedsInput-foreground, var(--vscode-charts-yellow));
 }
 
-:where(.automations-modal-widget) .automations-modal-run-state.state-nothingToDo,
 :where(.automations-modal-widget) .automations-modal-run-state.state-starting {
 	color: var(--vscode-descriptionForeground);
 }
 
 :where(.automations-modal-widget) .automations-modal-run-state.state-failed {
 	color: var(--vscode-errorForeground);
-}
-
-:where(.automations-modal-widget) .automations-modal-run-state.state-needsAttention {
-	color: var(--vscode-problemsWarningIcon-foreground, var(--vscode-editorWarning-foreground, var(--vscode-charts-orange)));
 }
 
 /* Session history and Templates pages */

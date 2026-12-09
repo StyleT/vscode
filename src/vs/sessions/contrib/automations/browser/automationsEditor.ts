@@ -5,7 +5,7 @@
 
 import * as dom from '../../../../base/browser/dom.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
-import { DisposableStore, markAsSingleton, MutableDisposable } from '../../../../base/common/lifecycle.js';
+import { MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { localize } from '../../../../nls.js';
 import { AccessibleContentProvider, AccessibleViewProviderId, AccessibleViewType } from '../../../../platform/accessibility/browser/accessibleView.js';
 import { AccessibleViewRegistry, IAccessibleViewImplementation } from '../../../../platform/accessibility/browser/accessibleViewRegistry.js';
@@ -35,8 +35,6 @@ import { AUTOMATIONS_MODAL_SETTING } from '../common/automationsSettings.js';
 import { AutomationsEditorInput } from './automationsEditorInput.js';
 import { AutomationCommands } from './automationCommands.js';
 import { AutomationsModalWidget, IAutomationsModalViewState } from './automationsModalWidget.js';
-import { AUTOMATIONS_MODAL_SAMPLE_CATALOGUE_SETTING, SampleAutomationService } from './automationsModalSampleCatalogue.js';
-import { IAutomationService } from '../../../../workbench/contrib/chat/common/automations/automationService.js';
 
 const AutomationsEditorFocusedContext = new RawContextKey<boolean>('automationsEditorFocused', false);
 
@@ -48,11 +46,6 @@ export class AutomationsEditor extends EditorPane {
 	private readonly widget = this._register(new MutableDisposable<AutomationsModalWidget>());
 	/** Where the modal was when it last closed in this window, so reopening it returns there. */
 	private static viewState: IAutomationsModalViewState | undefined;
-	/** Prototype only: the sample catalogue's services for this editor, alive while the widget uses them. */
-	private readonly sample = this._register(new MutableDisposable<DisposableStore>());
-	private sampleInstantiationService: IInstantiationService | undefined;
-	/** Prototype only: the sample catalogue itself, kept for the window until the setting changes. */
-	private static sampleService: SampleAutomationService | undefined;
 
 	constructor(
 		group: IEditorGroup,
@@ -69,11 +62,7 @@ export class AutomationsEditor extends EditorPane {
 	) {
 		super(AutomationsEditor.ID, group, telemetryService, themeService, storageService);
 		this._register(configurationService.onDidChangeConfiguration(event => {
-			if ([AUTOMATIONS_MODAL_SETTING, CHAT_AUTOMATIONS_ENABLED_SETTING, ChatAIDisabledSettingId, AUTOMATIONS_MODAL_SAMPLE_CATALOGUE_SETTING].some(key => event.affectsConfiguration(key))) {
-				if (event.affectsConfiguration(AUTOMATIONS_MODAL_SAMPLE_CATALOGUE_SETTING)) {
-					this.clearWidget();
-					this.clearSample();
-				}
+			if ([AUTOMATIONS_MODAL_SETTING, CHAT_AUTOMATIONS_ENABLED_SETTING, ChatAIDisabledSettingId].some(key => event.affectsConfiguration(key))) {
 				this.updateWidget();
 				if (!this.isEnabled() && this.input) {
 					void this.editorService.closeEditor({ editor: this.input, groupId: this.group.id }).catch(error => {
@@ -122,20 +111,7 @@ export class AutomationsEditor extends EditorPane {
 			return;
 		}
 		if (!this.widget.value) {
-			let instantiationService = this.widgetInstantiationService;
-			if (this.configurationService.getValue<boolean>(AUTOMATIONS_MODAL_SAMPLE_CATALOGUE_SETTING) === true) {
-				// The sample catalogue lasts for the window, like the saved place, so a run started from it or a sample dev box
-				// connected from it is still there when the modal reopens.
-				AutomationsEditor.sampleService ??= markAsSingleton(new SampleAutomationService());
-				if (!this.sample.value || !this.sampleInstantiationService) {
-					const sample = this.sample.value = new DisposableStore();
-					this.sampleInstantiationService = sample.add(this.widgetInstantiationService.createChild(new ServiceCollection([IAutomationService, AutomationsEditor.sampleService])));
-				}
-				instantiationService = this.sampleInstantiationService;
-			} else {
-				this.clearSample();
-			}
-			this.widget.value = instantiationService.createInstance(AutomationsModalWidget, this.container, async () => {
+			this.widget.value = this.widgetInstantiationService.createInstance(AutomationsModalWidget, this.container, async () => {
 				if (this.input) {
 					await this.editorService.closeEditor({ editor: this.input, groupId: this.group.id });
 				}
@@ -158,13 +134,6 @@ export class AutomationsEditor extends EditorPane {
 			AutomationsEditor.viewState = this.widget.value.getViewState();
 		}
 		this.widget.clear();
-	}
-
-	private clearSample(): void {
-		this.sample.clear();
-		this.sampleInstantiationService = undefined;
-		AutomationsEditor.sampleService?.dispose();
-		AutomationsEditor.sampleService = undefined;
 	}
 
 	override dispose(): void {

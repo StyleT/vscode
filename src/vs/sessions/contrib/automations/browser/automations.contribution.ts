@@ -32,8 +32,6 @@ import { ISessionsProvidersService } from '../../../../workbench/contrib/session
 import { ISessionsService } from '../../../../workbench/contrib/sessions/browser/sessionsService.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
 import { AUTOMATIONS_MODAL_SETTING } from '../common/automationsSettings.js';
-import { AUTOMATIONS_MODAL_SAMPLE_RESULTS_SETTING } from './automationsModalSampleResults.js';
-import { AUTOMATIONS_MODAL_SAMPLE_CATALOGUE_SETTING } from './automationsModalSampleCatalogue.js';
 
 class AutomationToolsContribution extends Disposable implements IWorkbenchContribution {
 	static readonly ID = 'sessions.contrib.automationTools';
@@ -186,24 +184,10 @@ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).regis
 			included: false,
 			tags: ['experimental'],
 			scope: ConfigurationScope.MACHINE,
-			description: localize('chat.automations.modal', "Changes the Automations layout to a modal, with Session history and Templates in a sidebar and your automations in a table you can sort and filter. Each row has Run Now and Edit, and the details beside the list show the latest run's summary and results. When disabled, Automations uses the cards and history view."),
+			description: localize('chat.automations.modal', "Changes the Automations layout to a modal, with Session history and Templates in a sidebar and your automations in a table you can sort and filter. Each row has Run Now and Edit, and the details beside the list show the latest run's status and results. When disabled, Automations uses the cards and history view."),
 			// Startup, so a changed assignment can't close an open modal and its form, or replace the cards view, mid-session.
 			// Changing the setting yourself still switches in place.
 			experiment: { mode: 'startup' },
-		},
-		[AUTOMATIONS_MODAL_SAMPLE_RESULTS_SETTING]: {
-			type: 'object',
-			default: {},
-			included: false,
-			scope: ConfigurationScope.MACHINE,
-			description: localize('chat.automations.sampleResults', "Prototype only. Sample run outcomes and results for the Automations modal, keyed by automation name, until the Agent Host reports them."),
-		},
-		[AUTOMATIONS_MODAL_SAMPLE_CATALOGUE_SETTING]: {
-			type: 'boolean',
-			default: false,
-			included: false,
-			scope: ConfigurationScope.MACHINE,
-			description: localize('chat.automations.sampleCatalogue', "Prototype only. Shows invented automations on This Computer, two dev boxes and GitHub in the Automations modal instead of your own, for demos. Nothing runs."),
 		},
 	},
 });
