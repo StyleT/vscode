@@ -4,14 +4,17 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { execFile } from 'child_process';
-import { promisify } from 'util';
+import { isDeepStrictEqual, promisify } from 'util';
 import type { IAgentHostAcpAgentConfig } from '../../common/agentHostSchema.js';
-import { MessageKind, ResponsePartKind, TurnState, type Turn } from '../../common/state/sessionState.js';
+import { MessageAttachmentKind, MessageKind, ResponsePartKind, TurnState, type MessageAttachment, type Turn } from '../../common/state/sessionState.js';
 
 interface INativeMessage {
 	readonly id: string;
 	readonly type: string;
 	readonly text?: string;
+	readonly model?: { id: string; providerID: string };
+	readonly time?: { created: number };
+	readonly files?: readonly { mime: string; data: string; name?: string; source: { type: string; uri?: string } }[];
 	readonly content?: readonly { type: string; text?: string }[];
 	readonly outcome?: string;
 }
@@ -59,17 +62,33 @@ export class OpenCodeSessions {
 		let current: Turn | undefined;
 		for (const message of await this.messages(cwd, sessionId)) {
 			if (message.type === 'user') {
-				current = { id: message.id, message: { text: message.text ?? '', origin: { kind: MessageKind.User } }, responseParts: [], usage: undefined, state: TurnState.Complete };
+				current = { id: hostIds.get(message.id) ?? message.id, message: { text: message.text ?? '', origin: { kind: MessageKind.User } }, responseParts: [], usage: undefined, state: TurnState.Complete };
+				if (message.time) {
+					current.startedAt = new Date(message.time.created).toISOString();
+				}
+				if (message.files?.length) {
+					current.message.attachments = message.files.map((file): MessageAttachment => file.source.type === 'uri' && file.source.uri
+						? { type: MessageAttachmentKind.Resource, uri: file.source.uri, label: file.name ?? file.source.uri }
+						: { type: MessageAttachmentKind.EmbeddedResource, data: file.data, contentType: file.mime, label: file.name ?? file.mime });
+				}
 				turns.push(current);
 			} else if (current && message.type === 'assistant') {
 				current.id = hostIds.get(message.id) ?? current.id;
+				if (message.model?.providerID && message.model.id) {
+					current.message.model = { id: message.model.providerID + '/' + message.model.id };
+				}
 				for (const [index, part] of (message.content ?? []).entries()) {
-					if (part.type === 'text' && part.text) {
-						current.responseParts.push({ id: message.id + ':' + index, kind: ResponsePartKind.Markdown, content: part.text });
+					if ((part.type === 'text' || part.type === 'reasoning') && part.text) {
+						current.responseParts.push({ id: message.id + ':' + index, kind: part.type === 'text' ? ResponsePartKind.Markdown : ResponsePartKind.Reasoning, content: part.text });
 					}
 				}
-			} else if (current && message.type === 'idle' && message.outcome !== 'succeeded') {
-				current.state = message.outcome === 'cancelled' ? TurnState.Cancelled : TurnState.Error;
+			} else if (current && message.type === 'idle') {
+				if (current.startedAt && message.time) {
+					current.duration = Math.max(0, message.time.created - Date.parse(current.startedAt));
+				}
+				if (message.outcome !== 'succeeded') {
+					current.state = message.outcome === 'cancelled' ? TurnState.Cancelled : TurnState.Error;
+				}
 			}
 		}
 		return turns;
@@ -85,9 +104,13 @@ export class OpenCodeSessions {
 		const prefix = nextUser < 0 ? messages : messages.slice(0, nextUser);
 		const before = nextUser < 0 ? undefined : messages[nextUser].id;
 		const child = await this.request<{ data: { id: string } }>(cwd, sessionId, 'session.fork', ['--data', JSON.stringify({ before })]);
+		if (!child.data.id || child.data.id === sessionId) {
+			throw new Error('OpenCode did not return a separate native session.');
+		}
 		const copied = await this.messages(cwd, child.data.id);
 		// The native service assigns new message IDs. Never bind a child at an uncertain boundary.
-		if (copied.length !== prefix.length || copied.some((m, i) => m.type !== prefix[i].type || m.text !== prefix[i].text)) {
+		const textParts = (message: INativeMessage) => message.content?.map(part => [part.type, part.text]);
+		if (copied.length !== prefix.length || copied.some((m, i) => m.type !== prefix[i].type || m.text !== prefix[i].text || !isDeepStrictEqual(textParts(m), textParts(prefix[i])))) {
 			throw new Error('The native OpenCode fork does not match the selected prefix.');
 		}
 		const childIds = new Map(prefix.map((m, i) => [m.id, copied[i].id]));
