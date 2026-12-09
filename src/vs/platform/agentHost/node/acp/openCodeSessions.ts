@@ -18,12 +18,12 @@ interface INativeMessage {
 
 const exec = promisify(execFile);
 
-/** Uses the same executable, environment, and local OpenCode service as the ACP peer. */
+/** Uses the same executable, environment, and native OpenCode store as the ACP peer. */
 export class OpenCodeSessions {
 	constructor(private readonly config: IAgentHostAcpAgentConfig) { }
 
 	private async request<T>(cwd: string, sessionId: string, operation: string, args: string[]): Promise<T> {
-		const { stdout } = await exec(this.config.command, ['api', operation, '--param', 'sessionID=' + sessionId, ...args], {
+		const { stdout } = await exec(this.config.command, ['api', '--standalone', operation, '--param', 'sessionID=' + sessionId, ...args], {
 			cwd, env: { ...process.env, ...this.config.env }, timeout: 30_000, maxBuffer: 32 * 1024 * 1024,
 		});
 		return JSON.parse(stdout) as T;
