@@ -10,18 +10,18 @@ import { createInterface } from 'node:readline';
 
 const [, , receipts, token] = process.argv;
 if (!receipts || !token) {
-	throw new Error('Usage: node fixture.mjs <test-receipt-file> <test-token>');
+	throw new Error('Usage: node openCodeMcpFixture.js <test-receipt-file> <test-token>');
 }
 
 for await (const line of createInterface({ input: process.stdin })) {
-	const request = JSON.parse(line);
+	const request: { id?: number | string; method: string; params?: { name?: string; protocolVersion?: string } } = JSON.parse(line);
 	if (request.id === undefined) {
 		continue;
 	}
 	let result;
 	switch (request.method) {
 		case 'initialize':
-			result = { protocolVersion: request.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'vscode-fixture', version: '1' } };
+			result = { protocolVersion: request.params?.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'vscode-fixture', version: '1' } };
 			break;
 		case 'ping':
 			result = {};
@@ -30,7 +30,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 			result = { tools: [{ name: 'fixture_token', description: 'Return the test token.', inputSchema: { type: 'object', properties: {} } }] };
 			break;
 		case 'tools/call':
-			if (request.params.name === 'fixture_token') {
+			if (request.params?.name === 'fixture_token') {
 				appendFileSync(receipts, 'tools/call\n');
 				result = { content: [{ type: 'text', text: token }] };
 			}
