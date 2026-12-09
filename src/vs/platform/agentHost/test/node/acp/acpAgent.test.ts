@@ -197,6 +197,9 @@ suite('AcpAgent', () => {
 		try {
 			await provider.chats.createChat(chat, session, { workingDirectories: [URI.file(workspace)] });
 			assert.deepStrictEqual(await dedicated.nextMessage('session/new'), { cwd: workspace, mcpServers: [{ name: 'fixture', command: 'fixture', args: [], env: [] }] });
+			const [declaration] = await provider.getChatCustomizations(chat, session);
+			assert.strictEqual(declaration.name, 'fixture');
+			assert.strictEqual(declaration.id, 'mcpServers#fixture');
 			enabled = false;
 			await provider.chats.sendMessage(chat, 'hi', undefined, undefined, 'turn');
 			assert.deepStrictEqual(await agentProcess.nextMessage('session/resume'), { sessionId: 'mcp-chat', cwd: workspace, mcpServers: [] });

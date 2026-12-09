@@ -19,12 +19,14 @@ import { ACP_AGENT_PROVIDER_PREFIX, type AgentChatMigrationResult, AgentPermissi
 import { deriveLegacyDefaultChat } from '../../common/agentHostLegacyDefaultChat.js';
 import { AgentHostMcpServersConfigKey, platformRootSchema, type IAgentHostAcpAgentConfig } from '../../common/agentHostSchema.js';
 import { createAgentModelGroupMeta } from '../../common/agentModelSource.js';
+import { withMcpServerSourceMeta } from '../../common/meta/mcpCustomizationMeta.js';
 import type { ResolveSessionConfigResult, SessionConfigCompletionsResult } from '../../common/state/protocol/commands.js';
-import type { AgentSelection, MessageAttachment, ModelSelection } from '../../common/state/protocol/state.js';
-import { MessageAttachmentKind, ToolCallStatus, type Customization, type Turn } from '../../common/state/sessionState.js';
+import { McpServerStatus, type AgentSelection, type MessageAttachment, type ModelSelection } from '../../common/state/protocol/state.js';
+import { CustomizationType, MessageAttachmentKind, ToolCallStatus, type Customization, type Turn } from '../../common/state/sessionState.js';
 import { IAgentConfigurationService } from '../agentConfigurationService.js';
 import { IAgentHostCustomizationEnablementService, targetForUnownedMcpServer } from '../agentHostCustomizationEnablementService.js';
 import { transportFromChildProcess } from '../codex/codexAppServerClient.js';
+import { buildMcpTopLevelCustomizationId } from '../shared/mcpCustomizationController.js';
 import { AcpClient, type IAcpClient, type IAcpTransport } from './acpClient.js';
 import { ACP_AUTH_REQUIRED_ERROR_CODE, ACP_PROTOCOL_VERSION, type AcpContentBlock, type AcpMcpServer, type IAcpAuthMethod, type IAcpInitializeResult, type IAcpPermissionOption, type IAcpRequestPermissionParams, type IAcpRequestPermissionResult, type IAcpSessionConfigOption, type IAcpSessionInfo, type IAcpSessionNotification, type IAcpSessionSetup } from './acpProtocol.js';
 import { AcpTurnMapper } from './acpTurnMapper.js';
@@ -744,8 +746,23 @@ export class AcpAgent extends Disposable implements IAgent {
 		return { items: [] };
 	}
 
-	async getChatCustomizations(): Promise<readonly Customization[]> {
-		return [];
+	async getChatCustomizations(chat: URI, context: URI | IAgentChatContext): Promise<readonly Customization[]> {
+		const owner = resolveAgentChatContext(context, chat).owner.get();
+		const state = this._chats.get(chat.toString());
+		return Object.keys(this._configuration?.getRootValue(platformRootSchema, AgentHostMcpServersConfigKey) ?? {}).map(name => {
+			const target = targetForUnownedMcpServer(name);
+			const decision = this._enablement.resolve(owner.toString(), target);
+			return {
+				type: CustomizationType.McpServer,
+				id: target.id,
+				uri: buildMcpTopLevelCustomizationId(this.id, AgentSession.id(owner), name),
+				name,
+				enablement: decision.kind === 'resolved' ? [...decision.enablement] : undefined,
+				// ACP accepts the declaration, but doesn't signal when a server becomes ready.
+				state: { kind: state?.connection && state.mcpServers.some(server => server.name === name) ? McpServerStatus.Starting : McpServerStatus.Stopped },
+				_meta: withMcpServerSourceMeta(undefined, 'user'),
+			};
+		});
 	}
 
 	async setWorkingDirectory(): Promise<void> {
