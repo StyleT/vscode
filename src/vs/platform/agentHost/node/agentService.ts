@@ -138,7 +138,7 @@ import { AgentHostSessionsV2CandidateResolution, AgentHostSessionsV2MigrationSer
 import type { IIsolatableFolders } from './shared/sessionIsolationTools.js';
 import { detachedWorktreeRecordUri, getPullRequestSessionBranchName, IAgentHostWorktreeIsolation, type IPullRequestClones, type IPullRequestRepository, type IRecordedWorktree, type IWorktreeHandOver, WORKTREE_META_REPOSITORY_ROOT, worktreeProjectFromRepositoryRoot } from './shared/worktreeIsolation.js';
 import { IAgentHostProviderService } from './agentHostProviderService.js';
-import { IAgentHostManagedSettingsService } from './agentHostManagedSettingsService.js';
+import { harnessPolicyId, IAgentHostManagedSettingsService } from './agentHostManagedSettingsService.js';
 import { findMcpServerName } from './shared/mcpCustomizationController.js';
 import type { IAgentHostSessionLifecycleCandidate } from './agentHostSessionLifecycle.js';
 import { IAgentHostCheckpointService } from '../common/agentHostCheckpointService.js';
@@ -3290,7 +3290,7 @@ export class AgentService extends Disposable implements IAgentService {
 	 * Codex stays registered after its mirrored `codexAgentEnabled` is turned off.
 	 */
 	private _isAgentDisabledOnHost(provider: AgentProvider): boolean {
-		return this._managedSettingsService.policy.get().deniedHarnesses.has(provider) || this._isAgentDisabledInHostConfig(provider);
+		return this._managedSettingsService.policy.get().deniedHarnesses.has(harnessPolicyId(provider)) || this._isAgentDisabledInHostConfig(provider);
 	}
 
 	private _isAgentDisabledInHostConfig(provider: AgentProvider): boolean {
@@ -3298,7 +3298,7 @@ export class AgentService extends Disposable implements IAgentService {
 	}
 
 	private async _assertHarnessCreationPolicy(provider: AgentProvider): Promise<void> {
-		if (provider !== CLAUDE_AGENT_PROVIDER_ID && provider !== CODEX_AGENT_PROVIDER_ID) {
+		if (provider !== CLAUDE_AGENT_PROVIDER_ID && provider !== CODEX_AGENT_PROVIDER_ID && harnessPolicyId(provider) !== 'acp') {
 			return;
 		}
 		let deniedHarnesses: ReadonlySet<AgentProvider>;
@@ -3307,7 +3307,7 @@ export class AgentService extends Disposable implements IAgentService {
 		} catch {
 			throw new AgentPolicyError(localize('agentHost.harnessPolicy.unavailable', "Unable to verify your organization's managed settings for '{0}'. Please try again.", provider));
 		}
-		if (deniedHarnesses.has(provider)) {
+		if (deniedHarnesses.has(harnessPolicyId(provider))) {
 			throw new ProtocolError(AhpErrorCodes.PermissionDenied, localize('agentHost.harnessPolicy.denied', "Your organization's managed settings do not allow new chats with '{0}'.", provider));
 		}
 	}
