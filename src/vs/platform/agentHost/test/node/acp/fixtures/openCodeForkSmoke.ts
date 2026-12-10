@@ -35,7 +35,7 @@ const secondModel = process.env.OPENCODE_SMOKE_MODEL_B;
 assert.ok((!firstModel && !secondModel) || (firstModel && secondModel && firstModel !== secondModel), 'Set both smoke model IDs to distinct catalog entries, or neither.');
 const config = { id: 'opencode', command: process.env.OPENCODE_EXECUTABLE || 'opencode', args: ['acp'] };
 const agent = new AcpAgent(config, undefined, new NullLogService(),
-	upcastPartial<IAgentConfigurationService>({ getRootValue: () => undefined }),
+	upcastPartial<IAgentConfigurationService>({ getRootValue: () => undefined, getChatConfigValues: () => undefined, updateChatConfig: () => { } }),
 	upcastPartial<IAgentHostCustomizationEnablementService>({}));
 const parent = URI.parse('ahp-chat://fixture/parent');
 const child = URI.parse('ahp-chat://fixture/child');
