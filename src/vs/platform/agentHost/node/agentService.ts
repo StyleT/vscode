@@ -11045,7 +11045,7 @@ export class AgentService extends Disposable implements IAgentService {
 			// No catalog records the minted default chat yet; the session state store imports it as the default chat.
 			this._sessionStateStore.noteCreatedSession(session, defaultChatUri);
 			const boundConfig: IAgentCreateSessionConfig = { ...(providerConfig ?? {}), session };
-			const context = this._chatContext(session, defaultChatUri, this._newDefaultChatStorageResource(session, defaultChatUri));
+			const context = createAgentChatCreationContext(this._stateManager, this._authService, session, defaultChatUri, this._newDefaultChatStorageResource(session, defaultChatUri), this._sessionStateStore.peek(session), boundConfig.workingDirectories ?? []);
 			const result = await provider.chats.createChat(defaultChatUri, config?.credentials ? { ...context, credentials: config.credentials } : context, this._toCreateChatOptions(boundConfig));
 			created = {
 				session,
@@ -14950,6 +14950,10 @@ export class AgentService extends Disposable implements IAgentService {
 				this._stateManager.rejectClientAction(channel, action, origin, 'Plugin enablement must be changed through its owning runtime.');
 				return;
 			}
+		}
+		if ((action.type === ActionType.SessionConfigChanged || action.type === ActionType.ChatConfigChanged) && Object.hasOwn(action, 'schema')) {
+			this._stateManager.rejectClientAction(channel, action, origin, 'Configuration schemas are host-owned.');
+			return;
 		}
 		// Client replacements must neither overwrite nor drop host-owned authorization state or runtime reports.
 		if (action.type === ActionType.SessionConfigChanged) {
