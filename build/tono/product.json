@@ -10,6 +10,14 @@
 	"darwinProfileUUID": "FA106CFD-FC9C-437A-9A10-D29F85D52ABD",
 	"darwinProfilePayloadUUID": "61339FB2-BE38-4606-B73B-CABD6F00816F",
 	"urlProtocol": "tono-vscode",
+	"profileTemplatesUrl": "https://main.vscode-cdn.net/core/profile-templates.json",
+	"editSessions.store": {
+		"url": "https://vscode-sync.trafficmanager.net/",
+		"authenticationProviders": {
+			"github": { "scopes": ["user:email"] },
+			"microsoft": { "scopes": ["openid", "profile", "email", "offline_access"] }
+		}
+	},
 	"extensionsGallery": {
 		"serviceUrl": "https://open-vsx.org/vscode/gallery",
 		"itemUrl": "https://open-vsx.org/vscode/item",
