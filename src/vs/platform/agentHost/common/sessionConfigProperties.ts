@@ -15,9 +15,8 @@ export type SessionWorkspaceTarget = 'folder' | 'worktree';
 export const chatConfigRevisionKey = 'vscode.chatConfigRevision';
 
 export function readChatConfigRevision(meta: Record<string, unknown> | undefined): { chat: string; revision: string } | undefined {
-	const value = meta?.[chatConfigRevisionKey];
-	return value && typeof value === 'object' && 'chat' in value && typeof value.chat === 'string'
-		&& /^[a-z][a-z0-9+.-]*:/i.test(value.chat) && 'revision' in value && typeof value.revision === 'string' ? { chat: value.chat, revision: value.revision } : undefined;
+	const value = meta?.[chatConfigRevisionKey] as { chat?: unknown; revision?: unknown } | undefined;
+	return typeof value?.chat === 'string' && /^[a-z][a-z0-9+.-]*:/i.test(value.chat) && typeof value.revision === 'string' ? { chat: value.chat, revision: value.revision } : undefined;
 }
 
 export interface ISessionConfigProperty {

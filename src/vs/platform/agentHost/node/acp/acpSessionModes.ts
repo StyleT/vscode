@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { hasKey } from '../../../../base/common/types.js';
 import { localize } from '../../../../nls.js';
 import type { IAcpModeHint } from '../../common/agentHostSchema.js';
 import { SessionConfigKey } from '../../common/sessionConfigKeys.js';
@@ -21,7 +22,7 @@ export interface IAcpModes {
 export function readAcpModes(setup: IAcpSessionSetup | null | undefined): IAcpModes | undefined {
 	const option = setup?.configOptions?.find(option => option.category === 'mode' && option.type === 'select');
 	if (option) {
-		const choices = (option.options ?? []).flatMap(entry => 'options' in entry ? entry.options : [entry])
+		const choices = (option.options ?? []).flatMap(entry => hasKey(entry, { options: true }) ? entry.options : [entry])
 			.map(choice => ({ id: choice.value, name: choice.name }));
 		return { choices: uniqueChoices(choices), current: typeof option.currentValue === 'string' ? option.currentValue : undefined, configId: option.id };
 	}

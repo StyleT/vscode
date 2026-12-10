@@ -187,8 +187,10 @@ suite('AcpAgent', () => {
 			id: 'workflow', name: 'Workflow', category: 'mode', type: 'select', currentValue: 'w',
 			options: [{ group: 'all', name: 'All', options: [{ value: 'w', name: 'Write' }, { value: 'r', name: 'Research' }] }],
 		};
-		agentProcess.handlers.set('session/new', () => ({ sessionId: 'native-1', configOptions: [modelOption, option],
-			modes: { currentModeId: 'wrong', availableModes: [{ id: 'wrong', name: 'Legacy' }] } }));
+		agentProcess.handlers.set('session/new', () => ({
+			sessionId: 'native-1', configOptions: [modelOption, option],
+			modes: { currentModeId: 'wrong', availableModes: [{ id: 'wrong', name: 'Legacy' }] }
+		}));
 		agentProcess.handlers.set('session/set_config_option', params => ({ configOptions: [modelOption, { ...option, currentValue: params.value }] }));
 		agentProcess.handlers.set('session/prompt', () => ({ stopReason: 'end_turn' }));
 		await agent.chats.createChat(chat, session, { config: { acpMode: 'r' } });
