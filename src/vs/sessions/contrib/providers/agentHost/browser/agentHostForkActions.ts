@@ -4,17 +4,13 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { raceTimeout } from '../../../../../base/common/async.js';
-import { Codicon } from '../../../../../base/common/codicons.js';
 import { IDisposable } from '../../../../../base/common/lifecycle.js';
 import { URI } from '../../../../../base/common/uri.js';
-import { localize, localize2 } from '../../../../../nls.js';
-import { Action2, MenuId, registerAction2 } from '../../../../../platform/actions/common/actions.js';
-import { ContextKeyExpr } from '../../../../../platform/contextkey/common/contextkey.js';
+import { localize } from '../../../../../nls.js';
+import { registerAction2 } from '../../../../../platform/actions/common/actions.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../../platform/instantiation/common/instantiation.js';
 import { ILogService } from '../../../../../platform/log/common/log.js';
 import { ForkConversationAction, IForkConversationOptions } from '../../../../../workbench/contrib/chat/browser/actions/chatForkActions.js';
-import { isResponseVM } from '../../../../../workbench/contrib/chat/common/model/chatViewModel.js';
-import { ChatContextKeyExprs, ChatContextKeys } from '../../../../../workbench/contrib/chat/common/actions/chatContextKeys.js';
 import { IChatService } from '../../../../../workbench/contrib/chat/common/chatService/chatService.js';
 import { ChatSessionForkError, IChatSessionRequestHistoryItem } from '../../../../../workbench/contrib/chat/common/chatSessionsService.js';
 import { isAgentHostProviderId } from '../../../../../workbench/contrib/sessions/common/agentHostSessionsProvider.js';
@@ -23,12 +19,8 @@ import { IFocusedSessionHostService } from '../../../../../workbench/services/se
 import { ISessionsManagementService } from '../../../../../workbench/contrib/sessions/common/sessionsManagement.js';
 import type { IForkChatOptions } from '../../../../../workbench/contrib/sessions/common/sessionsProvider.js';
 
-class AgentHostForkConversationAction extends ForkConversationAction {
+registerAction2(class extends ForkConversationAction {
 	protected override _captureForkNavigation(accessor: ServicesAccessor): () => boolean {
-		return AgentHostForkConversationAction.captureForkNavigation(accessor);
-	}
-
-	static captureForkNavigation(accessor: ServicesAccessor): () => boolean {
 		const sessionsService = accessor.get(ISessionsService);
 		const focusedSessionHostService = accessor.get(IFocusedSessionHostService);
 		const navigationRequest = sessionsService.navigationRequest.get();
@@ -42,11 +34,7 @@ class AgentHostForkConversationAction extends ForkConversationAction {
 			&& focusedHost.chat.get() === activeChat;
 	}
 
-	protected override _tryForkAsChat(instantiationService: IInstantiationService, sourceSessionResource: URI, request: IChatSessionRequestHistoryItem | undefined, options?: IForkConversationOptions, canOpenFork: () => boolean = () => true): Promise<boolean> {
-		return AgentHostForkConversationAction.tryForkAsChat(instantiationService, sourceSessionResource, request, options, canOpenFork);
-	}
-
-	static async tryForkAsChat(instantiationService: IInstantiationService, sourceSessionResource: URI, request: IChatSessionRequestHistoryItem | undefined, options?: IForkConversationOptions, canOpenFork: () => boolean = () => true, responseTurnId?: string): Promise<boolean> {
+	protected override async _tryForkAsChat(instantiationService: IInstantiationService, sourceSessionResource: URI, request: IChatSessionRequestHistoryItem | undefined, options?: IForkConversationOptions, canOpenFork: () => boolean = () => true): Promise<boolean> {
 		return instantiationService.invokeFunction(async accessor => {
 			const sessionsManagementService = accessor.get(ISessionsManagementService);
 			const sessionsService = accessor.get(ISessionsService);
@@ -61,9 +49,7 @@ class AgentHostForkConversationAction extends ForkConversationAction {
 
 			const requests = chatService.getSession(sourceSessionResource)?.getRequests();
 			let turnId: string | undefined;
-			if (responseTurnId) {
-				turnId = responseTurnId;
-			} else if (request) {
+			if (request) {
 				const requestIdx = requests?.findIndex(r => r.id === request.id) ?? -1;
 				if (requestIdx <= 0) {
 					return false;
@@ -157,33 +143,5 @@ class AgentHostForkConversationAction extends ForkConversationAction {
 				await sessionsService.openSession(forkedSessionResource, { source: 'fork' });
 			}
 		});
-	}
-}
-
-registerAction2(AgentHostForkConversationAction);
-
-registerAction2(class extends Action2 {
-	constructor() {
-		super({
-			id: 'sessions.action.forkFromResponse',
-			title: localize2('forkFromResponse', "Fork from Here"),
-			icon: Codicon.repoForked,
-			menu: {
-				id: MenuId.ChatMessageFooter,
-				group: 'navigation',
-				order: 6,
-				when: ContextKeyExpr.and(ChatContextKeys.isResponse, ChatContextKeyExprs.isAgentHostSession, ChatContextKeys.chatSessionSupportsFork, ChatContextKeys.requestInProgress.negate(), ChatContextKeys.readOnly.negate()),
-			},
-		});
-	}
-
-	async run(accessor: ServicesAccessor, item: unknown): Promise<void> {
-		if (!isResponseVM(item)) {
-			return;
-		}
-		const canOpen = AgentHostForkConversationAction.captureForkNavigation(accessor);
-		if (!await AgentHostForkConversationAction.tryForkAsChat(accessor.get(IInstantiationService), item.sessionResource, undefined, undefined, canOpen, item.requestId)) {
-			throw new Error(localize('forkFromResponse.unsupported', "This session cannot fork from the selected response."));
-		}
 	}
 });

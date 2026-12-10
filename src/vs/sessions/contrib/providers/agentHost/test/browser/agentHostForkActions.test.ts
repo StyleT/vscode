@@ -22,7 +22,7 @@ import { IChatWidgetService } from '../../../../../../workbench/contrib/chat/bro
 import { IChatService } from '../../../../../../workbench/contrib/chat/common/chatService/chatService.js';
 import { ChatSessionForkError, IChatSession, IChatSessionsService } from '../../../../../../workbench/contrib/chat/common/chatSessionsService.js';
 import { IChatModel, IChatRequestModel } from '../../../../../../workbench/contrib/chat/common/model/chatModel.js';
-import { IChatRequestViewModel, IChatResponseViewModel } from '../../../../../../workbench/contrib/chat/common/model/chatViewModel.js';
+import { IChatRequestViewModel } from '../../../../../../workbench/contrib/chat/common/model/chatViewModel.js';
 import { LOCAL_AGENT_HOST_PROVIDER_ID } from '../../../../../../workbench/contrib/sessions/common/agentHostSessionsProvider.js';
 import { IOpenSessionOptions, ISessionNavigationRequest, ISessionsService } from '../../../../../../workbench/contrib/sessions/browser/sessionsService.js';
 import { IFocusedSessionHostService } from '../../../../../../workbench/services/sessions/browser/sessionHost.js';
@@ -127,10 +127,6 @@ suite('Agent Host fork actions', () => {
 		});
 		return {
 			source, sourceChat, forkChat, forkCalls, forkOptions, opens, recoveryChoices, started, historyStarted, activeSession, activeChat, initialActiveSession, navigationRequest, onDidChangeSessions,
-			forkFromResponse: (requestId: string) => instantiationService.invokeFunction(
-				CommandsRegistry.getCommand('sessions.action.forkFromResponse')!.handler,
-				upcastPartial<IChatResponseViewModel>({ requestId, sessionResource: sourceChat.resource, setVote: () => { } }),
-			),
 			setForkGate: (gate: Promise<void>) => forkGate = gate,
 			setHistoryGate: (gate: Promise<void>) => historyGate = gate,
 			setForkAvailable: (available: boolean) => {
@@ -150,13 +146,6 @@ suite('Agent Host fork actions', () => {
 			},
 		};
 	}
-
-	test('forks the selected response A even after B has completed', async () => {
-		const harness = createHarness(true, true, ['A', 'B']);
-		await harness.forkFromResponse('A');
-		assert.deepStrictEqual(harness.forkCalls, [{ kind: 'chat', source: harness.sourceChat.resource, requestId: 'A' }]);
-		assert.deepStrictEqual(harness.opens.map(open => open.resource), [harness.forkChat.resource]);
-	});
 
 	for (const multipleChats of [false, true]) {
 		for (const peer of [false, true]) {

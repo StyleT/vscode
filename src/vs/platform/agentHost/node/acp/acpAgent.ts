@@ -5,8 +5,10 @@
 
 import { spawn } from 'child_process';
 import * as os from 'os';
+import { CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
+import { equals } from '../../../../base/common/objects.js';
 import { observableValue, type IObservable, type ISettableObservable } from '../../../../base/common/observable.js';
 import { basename } from '../../../../base/common/path.js';
 import { hasKey } from '../../../../base/common/types.js';
@@ -28,8 +30,8 @@ import { transportFromChildProcess } from '../shared/stdioJsonRpc.js';
 import { AcpClient, type IAcpClient, type IAcpTransport } from './acpClient.js';
 import { ACP_AUTH_REQUIRED_ERROR_CODE, ACP_PROTOCOL_VERSION, type AcpContentBlock, type AcpMcpServer, type IAcpAuthMethod, type IAcpInitializeResult, type IAcpPermissionOption, type IAcpRequestPermissionParams, type IAcpRequestPermissionResult, type IAcpSessionConfigOption, type IAcpSessionInfo, type IAcpSessionNotification, type IAcpSessionSetup } from './acpProtocol.js';
 import { AcpMcpConfiguration } from './acpMcpConfiguration.js';
+import { acpModeConfig, readAcpModes, selectedAcpMode, type IAcpModes } from './acpSessionModes.js';
 import { AcpTurnMapper } from './acpTurnMapper.js';
-import { OpenCodeSessions } from './openCodeSessions.js';
 
 export function acpProviderId(config: Pick<IAgentHostAcpAgentConfig, 'id'>): string {
 	return `${ACP_AGENT_PROVIDER_PREFIX}${config.id}`;
@@ -63,10 +65,11 @@ interface IAcpConnection {
 }
 
 interface IAcpChatState {
+	modes?: IAcpModes;
+	preparingTurn?: CancellationTokenSource;
 	defaultModelId?: string;
 	readonly owner: () => URI;
 	mcpServers: readonly AcpMcpServer[];
-	readonly anchors: Map<string, string>;
 	readonly chat: URI;
 	readonly sessionId: string;
 	readonly cwd: string;
@@ -80,7 +83,6 @@ interface IAcpChatState {
 
 interface IAcpChatProviderData {
 	readonly defaultModelId?: string;
-	readonly anchors?: Record<string, string>;
 	readonly sessionId: string;
 	readonly cwd: string;
 }
@@ -103,10 +105,6 @@ export class AcpAgent extends Disposable implements IAgent {
 	readonly id: string;
 	readonly agentHostCapabilities = { workspaceConversion: false } as const;
 
-	/**
-	 * Generic ACP peers supply their models in session/new. OpenCode also
-	 * exposes a read-only catalog, so its first chat needs no throwaway session.
-	 */
 	private readonly _models: ISettableObservable<readonly IAgentModelInfo[]>;
 	readonly models: IObservable<readonly IAgentModelInfo[]>;
 
@@ -117,9 +115,7 @@ export class AcpAgent extends Disposable implements IAgent {
 	readonly onDidDiscoverChats = this._onDidDiscoverChats.event;
 
 	readonly onDidMaterializeChat = Event.None;
-	private readonly _chatDataChanged = this._register(new Emitter<{ chat: URI; providerData: string }>());
-	readonly onDidChangeChatData = this._chatDataChanged.event;
-	private _openCode: OpenCodeSessions | undefined;
+	readonly onDidChangeChatData = Event.None;
 	readonly onDidSpawnChat = Event.None;
 
 	private readonly _mcp: AcpMcpConfiguration;
@@ -135,24 +131,19 @@ export class AcpAgent extends Disposable implements IAgent {
 		private readonly _config: IAgentHostAcpAgentConfig,
 		private readonly _launch: AcpAgentLauncher = spawnAcpAgent,
 		@ILogService private readonly _logService: ILogService,
-		@IAgentConfigurationService configuration: IAgentConfigurationService,
+		@IAgentConfigurationService private readonly _configuration: IAgentConfigurationService,
 		@IAgentHostCustomizationEnablementService enablement: IAgentHostCustomizationEnablementService,
 	) {
 		super();
 		this.id = acpProviderId(_config);
-		this._mcp = new AcpMcpConfiguration(configuration, enablement);
+		this._mcp = new AcpMcpConfiguration(_configuration, enablement);
 		this._models = observableValue<readonly IAgentModelInfo[]>(this, [defaultModel(this.id)]);
 		this.models = this._models;
-		// The new-chat picker needs a catalog even when external history discovery is off.
-		// Initialize the configured CLI without listing or creating any conversations.
-		if (basename(_config.command) === 'opencode' && _config.args?.length === 1 && _config.args[0] === 'acp') {
-			void this._getConnection().catch(error => this._logService.warn(`[ACP:${this.id}] Catalog startup failed`, error));
-		}
 	}
 
 	getDescriptor(): IAgentDescriptor {
 		const name = this._displayName;
-		return { provider: this.id, displayName: name, description: localize('acp.description', "{0} (Agent Client Protocol)", name), ...(this._openCode ? { capabilities: { multipleChats: { fork: true, sideChat: true } } } : {}) };
+		return { provider: this.id, displayName: name, description: localize('acp.description', "{0} (Agent Client Protocol)", name) };
 	}
 
 	private get _displayName(): string {
@@ -201,7 +192,7 @@ export class AcpAgent extends Disposable implements IAgent {
 			throw new Error(localize('acp.stopped', "{0} was stopped during startup.", this._displayName));
 		}
 		disposables.add(client);
-		disposables.add(client.onNotification('session/update', params => this._handleSessionUpdate(params)));
+		disposables.add(client.onNotification('session/update', params => this._handleSessionUpdate(client, params)));
 		disposables.add(client.onRequest('session/request_permission', params => this._handlePermissionRequest(params).then(result => ({ result }))));
 		let connection: IAcpConnection | undefined;
 		disposables.add(client.onExit(e => {
@@ -220,22 +211,6 @@ export class AcpAgent extends Disposable implements IAgent {
 				throw new Error(localize('acp.unsupportedVersion', "{0} speaks ACP version {1}; only version {2} is supported.", this._displayName, initialize.protocolVersion, ACP_PROTOCOL_VERSION));
 			}
 			connection = { client, initialize, disposables, dedicated };
-			if (dedicated) {
-				return connection;
-			}
-			const isOpenCode = initialize.agentInfo?.name === 'OpenCode' && initialize.agentInfo.version?.startsWith('2.')
-				&& initialize.agentCapabilities?.sessionCapabilities?.fork && this._config.args?.length === 1 && this._config.args[0] === 'acp';
-			this._openCode = isOpenCode ? new OpenCodeSessions(this._config) : undefined;
-			if (this._openCode) {
-				try {
-					const ids = await this._openCode.modelIds();
-					this._models.set([defaultModel(this.id), ...ids.map(id => ({ id, name: id, provider: this.id, supportsVision: false, _meta: createAgentModelGroupMeta(this.id) }))], undefined);
-				} catch (error) {
-					this._logService.warn(`[ACP:${this.id}] Model discovery unavailable; using the session catalog`, error);
-				}
-			}
-			// The host reads descriptors when the model catalog changes.
-			this._models.set([...this._models.get()], undefined);
 			return connection;
 		} catch (error) {
 			disposables.dispose();
@@ -288,7 +263,12 @@ export class AcpAgent extends Disposable implements IAgent {
 			const setup = await this._reopenSession(connection, state.sessionId, state.cwd, servers);
 			state.connection = connection;
 			state.mcpServers = servers;
+			state.configOptions = [];
+			state.modes = undefined;
 			this._applySetup(state, setup);
+			if (!state.preparingTurn) {
+				this._refreshModeConfig(state);
+			}
 			return connection;
 		} catch (error) {
 			if (connection.dedicated) {
@@ -323,52 +303,38 @@ export class AcpAgent extends Disposable implements IAgent {
 		abort: chat => this._abort(chat),
 		changeModel: (chat, model) => this._changeModel(chat, model),
 		changeAgent: async (_chat: URI, _agent: AgentSelection | undefined) => { /* ACP modes are not mapped to agents yet. */ },
-		getMessages: async (chat): Promise<readonly Turn[]> => {
-			const state = this._chats.get(chat.toString());
-			return this._openCode && state ? this._openCode.turns(state.cwd, state.sessionId, state.anchors) : [];
-		},
+		getMessages: async (): Promise<readonly Turn[]> => [],
 	};
 
 	private async _createChat(chat: URI, _context: URI | IAgentChatContext, options?: IAgentCreateChatOptions): Promise<IAgentCreateChatResult> {
-		let cwd = options?.workingDirectories?.[0]?.fsPath ?? os.homedir();
+		if (options?.fork) {
+			throw new Error(localize('acp.noSelectedFork', "This ACP peer does not support selected-turn forks."));
+		}
+		const cwd = options?.workingDirectories?.[0]?.fsPath ?? os.homedir();
 		const shared = await this._getConnection();
 		let sessionId: string;
 		let setup: IAcpSessionSetup | null;
-		let anchors = new Map<string, string>();
 		const owner = resolveAgentChatContext(_context, chat).owner;
 		const mcpServers = this._mcp.forPeer(owner.get(), shared.initialize.agentCapabilities);
 		const connection = mcpServers.length ? await this._connect(true) : shared;
 		try {
-			if (options?.fork) {
-				if (!this._openCode) {
-					throw new Error(localize('acp.noSelectedFork', "This ACP peer does not support selected-turn forks."));
-				}
-				const fork = options.fork;
-				const source = this._requireChat(fork.source);
-				cwd = source.cwd;
-				const inherited = new Map<string, string>();
-				for (const [parent, child] of fork.turnIdMapping ?? []) {
-					inherited.set(child, source.anchors.get(parent) ?? parent);
-				}
-				const child = await this._openCode.fork(cwd, source.sessionId, source.anchors.get(fork.turnId) ?? fork.turnId, inherited);
-				sessionId = child.sessionId;
-				anchors = child.anchors;
-				setup = await this._reopenSession(connection, sessionId, cwd, mcpServers);
-			} else {
-				const result = await connection.client.request('session/new', { cwd, mcpServers });
-				sessionId = result.sessionId;
-				setup = result;
-			}
+			const result = await connection.client.request('session/new', { cwd, mcpServers });
+			sessionId = result.sessionId;
+			setup = result;
 		} catch (error) {
 			if (connection.dedicated) {
 				connection.disposables.dispose();
 			}
 			throw this._describeError(error, connection);
 		}
-		const state = this._track(chat, sessionId, cwd, connection, anchors, () => owner.get(), mcpServers);
+		const state = this._track(chat, sessionId, cwd, connection, () => owner.get(), mcpServers);
 		this._noteHostSession(sessionId, owner.get());
 		try {
 			this._applySetup(state, setup);
+			const mode = selectedAcpMode(options?.config, this._modeHints);
+			if (mode) {
+				await this._setMode(state, connection, mode);
+			}
 			if (options?.model) {
 				await this._changeModel(chat, options.model);
 			}
@@ -400,7 +366,7 @@ export class AcpAgent extends Disposable implements IAgent {
 			data = { sessionId: info.sessionId, cwd: info.cwd };
 			recovered = true;
 		}
-		const state = this._track(chat, data.sessionId, data.cwd, undefined, new Map(Object.entries(data.anchors ?? {})), () => resolveAgentChatContext(context, chat).owner.get(), []);
+		const state = this._track(chat, data.sessionId, data.cwd, undefined, () => resolveAgentChatContext(context, chat).owner.get(), []);
 		state.defaultModelId = data.defaultModelId;
 		try {
 			await this._ensureBound(state);
@@ -505,12 +471,12 @@ export class AcpAgent extends Disposable implements IAgent {
 	// #endregion
 
 	private _providerData(state: IAcpChatState): string {
-		return JSON.stringify({ sessionId: state.sessionId, cwd: state.cwd, defaultModelId: state.defaultModelId, anchors: state.anchors.size ? Object.fromEntries(state.anchors) : undefined });
+		return JSON.stringify({ sessionId: state.sessionId, cwd: state.cwd, defaultModelId: state.defaultModelId });
 	}
 
-	private _track(chat: URI, sessionId: string, cwd: string, connection: IAcpConnection | undefined, anchors: Map<string, string>, owner: () => URI, mcpServers: readonly AcpMcpServer[]): IAcpChatState {
+	private _track(chat: URI, sessionId: string, cwd: string, connection: IAcpConnection | undefined, owner: () => URI, mcpServers: readonly AcpMcpServer[]): IAcpChatState {
 		const now = Date.now();
-		const state: IAcpChatState = { chat, sessionId, cwd, anchors, owner, mcpServers, createdAt: now, modifiedAt: now, connection, configOptions: [], turn: undefined };
+		const state: IAcpChatState = { chat, sessionId, cwd, owner, mcpServers, createdAt: now, modifiedAt: now, connection, configOptions: [], turn: undefined };
 		this._chats.set(chat.toString(), state);
 		this._chatBySessionId.set(sessionId, state);
 		return state;
@@ -531,6 +497,7 @@ export class AcpAgent extends Disposable implements IAgent {
 			return;
 		}
 		this._untrack(state);
+		state.preparingTurn?.cancel();
 		this._cancelPermissions(state.sessionId);
 		const connection = state.connection;
 		if (connection?.initialize.agentCapabilities?.sessionCapabilities?.close) {
@@ -545,11 +512,33 @@ export class AcpAgent extends Disposable implements IAgent {
 
 	private async _sendMessage(chat: URI, prompt: string, attachments: readonly MessageAttachment[] | undefined, turnId: string | undefined): Promise<void> {
 		const state = this._requireChat(chat);
-		if (state.turn && !state.turn.ended) {
+		if (state.preparingTurn || (state.turn && !state.turn.ended)) {
 			throw new Error(localize('acp.busy', "{0} is still working on the previous turn.", this._displayName));
 		}
-		const connection = await this._ensureBound(state);
+		// Capture the submitted choice before rebinding; later UI changes belong to the next turn.
+		const target = { session: state.owner().toString(), chat: chat.toString() };
+		const selected = selectedAcpMode(this._configuration.getChatConfigValues(target), this._modeHints);
+		const previousConnection = state.connection;
+		const preparingTurn = new CancellationTokenSource();
+		state.preparingTurn = preparingTurn;
 		const mapper = new AcpTurnMapper(chat, turnId ?? generateUuid());
+		let connection: IAcpConnection;
+		try {
+			connection = await this._ensureBound(state);
+			if (selected !== undefined && !preparingTurn.token.isCancellationRequested) {
+				await this._setMode(state, connection, selected);
+			}
+			if (connection !== previousConnection) {
+				this._refreshModeConfig(state);
+			}
+			if (preparingTurn.token.isCancellationRequested) {
+				this._fire(mapper.finish('cancelled'));
+				return;
+			}
+		} finally {
+			state.preparingTurn = undefined;
+			preparingTurn.dispose();
+		}
 		state.turn = mapper;
 		state.modifiedAt = Date.now();
 		const content: AcpContentBlock[] = [{ type: 'text', text: prompt }, ...attachmentsToContent(attachments)];
@@ -562,6 +551,10 @@ export class AcpAgent extends Disposable implements IAgent {
 
 	private async _abort(chat: URI): Promise<void> {
 		const state = this._chats.get(chat.toString());
+		if (state?.preparingTurn) {
+			state.preparingTurn.cancel();
+			return;
+		}
 		if (!state?.connection || !state.turn || state.turn.ended) {
 			return;
 		}
@@ -573,18 +566,39 @@ export class AcpAgent extends Disposable implements IAgent {
 		const state = this._requireChat(chat);
 		const connection = await this._ensureBound(state);
 		const option = state.configOptions.find(o => o.category === 'model');
-		const id = model.id === ACP_DEFAULT_MODEL_ID ? (this._openCode ? state.defaultModelId : undefined) : model.id;
+		const id = model.id === ACP_DEFAULT_MODEL_ID ? state.defaultModelId : model.id;
 		if (!id || option?.currentValue === id) {
 			return;
 		}
 		if (!option || !modelsFromConfigOptions(this.id, [option]).some(m => m.id === id)) {
-			if (this._openCode) {
-				throw new Error(localize('acp.missingModel', "{0} does not offer model \"{1}\" for this session.", this._displayName, id));
-			}
-			return;
+			throw new Error(localize('acp.missingModel', "{0} does not offer model \"{1}\" for this session.", this._displayName, id));
 		}
 		const result = await connection.client.request('session/set_config_option', { sessionId: state.sessionId, configId: option.id, value: id });
 		this._applySetup(state, { configOptions: result.configOptions });
+	}
+
+	private async _setMode(state: IAcpChatState, connection: IAcpConnection, mode: string): Promise<void> {
+		const modes = state.modes;
+		if (!modes?.choices.some(choice => choice.id === mode)) {
+			throw new Error(localize('acp.missingMode', "{0} does not offer mode \"{1}\" for this session.", this._displayName, mode));
+		}
+		if (mode === modes.current) {
+			return;
+		}
+		if (modes.configId !== undefined) {
+			const result = await connection.client.request('session/set_config_option', { sessionId: state.sessionId, configId: modes.configId, value: mode });
+			if (state.connection === connection) {
+				this._applySetup(state, { configOptions: result.configOptions });
+			}
+		} else {
+			await connection.client.request('session/set_mode', { sessionId: state.sessionId, modeId: mode });
+			if (state.connection === connection) {
+				state.modes = { ...modes, current: mode };
+			}
+		}
+		if (state.connection !== connection || state.modes?.current !== mode) {
+			throw new Error(localize('acp.unconfirmedMode', "{0} did not confirm the selected mode.", this._displayName));
+		}
 	}
 
 	private _requireChat(chat: URI): IAcpChatState {
@@ -595,7 +609,26 @@ export class AcpAgent extends Disposable implements IAgent {
 		return state;
 	}
 
+	private _refreshModeConfig(state: IAcpChatState): void {
+		const target = { session: state.owner().toString(), chat: state.chat.toString() };
+		this._configuration.refreshChatConfig(target, current => {
+			const result = acpModeConfig(state.modes, this._modeHints, current);
+			// A newer selection made while the peer was answering belongs to the next turn.
+			if (state.preparingTurn) {
+				const pending = selectedAcpMode(current.values, this._modeHints);
+				if (pending && state.modes?.choices.some(choice => choice.id === pending)) {
+					return acpModeConfig({ ...state.modes, current: pending }, this._modeHints, current);
+				}
+			}
+			return result;
+		});
+	}
+
 	private _applySetup(state: IAcpChatState, setup: IAcpSessionSetup | null | undefined): void {
+		const modes = readAcpModes(setup);
+		if (modes) {
+			state.modes = modes;
+		}
 		if (setup?.configOptions) {
 			state.configOptions = setup.configOptions;
 			const current = setup.configOptions.find(option => option.category === 'model')?.currentValue;
@@ -613,25 +646,35 @@ export class AcpAgent extends Disposable implements IAgent {
 
 	// #region Agent → client traffic
 
-	private _handleSessionUpdate(params: IAcpSessionNotification): void {
+	private _handleSessionUpdate(client: IAcpClient, params: IAcpSessionNotification): void {
 		const state = this._chatBySessionId.get(params.sessionId);
-		if (!state) {
+		if (!state || state.connection?.client !== client) {
 			// Replayed history (session/load) or updates after a turn ended.
 			return;
 		}
-		if (params.update.sessionUpdate === 'session_info_update' || params.update.sessionUpdate === 'config_option_update') {
+		if (params.update.sessionUpdate === 'current_mode_update' || params.update.sessionUpdate === 'config_option_update') {
+			const previous = state.modes;
+			const before = previous?.current;
 			if (params.update.sessionUpdate === 'config_option_update') {
 				this._applySetup(state, { configOptions: (params.update as { configOptions: readonly IAcpSessionConfigOption[] }).configOptions });
+			} else if (state.modes && hasKey(params.update, { currentModeId: true }) && typeof params.update.currentModeId === 'string') {
+				state.modes = { ...state.modes, current: params.update.currentModeId };
+			}
+			const hasCurrent = state.modes?.choices.some(choice => choice.id === state.modes?.current);
+			if (!equals(previous?.choices, state.modes?.choices) || previous?.choices.some(choice => choice.id === before) !== hasCurrent) {
+				this._refreshModeConfig(state);
+			} else if (state.modes && before !== state.modes.current && !state.preparingTurn) {
+				const target = { session: state.owner().toString(), chat: state.chat.toString() };
+				const selected = selectedAcpMode(this._configuration.getChatConfigValues(target), this._modeHints);
+				if (selected === undefined || selected === before) {
+					this._configuration.updateChatConfig(target, acpModeConfig(state.modes, this._modeHints).values);
+				}
 			}
 			return;
 		}
 		const update = params.update;
 		if (!state.turn) {
 			return;
-		}
-		if (this._openCode && !state.turn.ended && update.sessionUpdate === 'agent_message_chunk' && hasKey(update, { content: true }) && typeof update.messageId === 'string' && state.anchors.get(state.turn.turnId) !== update.messageId) {
-			state.anchors.set(state.turn.turnId, update.messageId);
-			this._chatDataChanged.fire({ chat: state.chat, providerData: this._providerData(state) });
 		}
 		this._fire(state.turn.map(update));
 	}
@@ -693,7 +736,7 @@ export class AcpAgent extends Disposable implements IAgent {
 		const state = this._chats.get(chat.toString());
 		if (state) {
 			const current = state.configOptions.find(option => option.category === 'model')?.currentValue;
-			return { chat, startTime: state.createdAt, modifiedTime: state.modifiedAt, workingDirectories: [URI.file(state.cwd)], ...(this._openCode && typeof current === 'string' ? { model: { id: current } } : {}) };
+			return { chat, startTime: state.createdAt, modifiedTime: state.modifiedAt, workingDirectories: [URI.file(state.cwd)], ...(typeof current === 'string' ? { model: { id: current } } : {}) };
 		}
 		const data = parseProviderData(providerData);
 		return data && options?.registryFallback ? { chat, ...options.registryFallback, workingDirectories: [URI.file(data.cwd)] } : undefined;
@@ -714,7 +757,20 @@ export class AcpAgent extends Disposable implements IAgent {
 	respondToUserInputRequest(): void { }
 
 	async resolveChatConfig(params: IAgentResolveChatConfigParams): Promise<ResolveSessionConfigResult> {
-		return { schema: { type: 'object', properties: {} }, values: params.config ?? {} };
+		const hints = this._modeHints;
+		const selected = selectedAcpMode(params.config, hints);
+		const result = acpModeConfig({ choices: hints, current: selected ?? hints[0]?.id }, hints);
+		// The first hint labels the draft control; only a user selection overrides the peer's own default.
+		return { schema: result.schema, values: { ...params.config, ...(selected ? result.values : {}) } };
+	}
+
+	private get _modeHints() {
+		return this._config.modes ?? [];
+	}
+
+	getBoundChatConfig(chat: URI, base: ResolveSessionConfigResult | undefined): ResolveSessionConfigResult | undefined {
+		const state = this._chats.get(chat.toString());
+		return state ? acpModeConfig(state.modes, this._modeHints, base) : base;
 	}
 
 	getInheritedChatConfig(): undefined {
@@ -786,9 +842,7 @@ function parseProviderData(providerData: string | undefined): IAcpChatProviderDa
 		if (typeof data?.sessionId !== 'string' || typeof data.cwd !== 'string') {
 			return undefined;
 		}
-		const anchors = data.anchors && typeof data.anchors === 'object' && !Array.isArray(data.anchors)
-			? Object.fromEntries(Object.entries(data.anchors).filter(([, id]) => typeof id === 'string')) : undefined;
-		return { sessionId: data.sessionId, cwd: data.cwd, anchors, defaultModelId: typeof data.defaultModelId === 'string' ? data.defaultModelId : undefined };
+		return { sessionId: data.sessionId, cwd: data.cwd, defaultModelId: typeof data.defaultModelId === 'string' ? data.defaultModelId : undefined };
 	} catch {
 		return undefined;
 	}
@@ -818,7 +872,7 @@ export function modelsFromConfigOptions(provider: string, options: readonly IAcp
 	for (const entry of option?.options ?? []) {
 		const choices = hasKey(entry, { options: true }) ? entry.options : [entry];
 		for (const choice of choices) {
-			models.push({ provider, id: choice.value, name: choice.name, supportsVision: false, ...(choice.value.includes('/') ? { _meta: createAgentModelGroupMeta(provider) } : {}) });
+			models.push({ provider, id: choice.value, name: choice.name, supportsVision: false, _meta: createAgentModelGroupMeta(provider) });
 		}
 	}
 	return models;
