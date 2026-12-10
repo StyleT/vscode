@@ -340,17 +340,19 @@ export class AcpAgent extends Disposable implements IAgent {
 	};
 
 	private async _createChat(chat: URI, _context: URI | IAgentChatContext, options?: IAgentCreateChatOptions): Promise<IAgentCreateChatResult> {
-		const cwd = (options?.fork ? this._chats.get(options.fork.source.toString())?.cwd : undefined) ?? options?.workingDirectories?.[0]?.fsPath ?? os.homedir();
-		const shared = await this._getConnection();
 		const { owner, workspaceless } = resolveAgentChatContext(_context, chat);
-		const mcpServers = await this._mcp.forNewSession(owner.get(), shared.initialize.agentCapabilities,
-			workspaceless ? { kind: 'workspaceless' } : { kind: 'directory', uri: URI.file(cwd) });
-		if (!mcpServers) {
-			// The host may only finalize a worktree after createChat returns. Its first send supplies the resolved folder.
-			this._provisional.set(chat.toString(), { owner, options });
-			return { provisional: true };
+		if (!options?.isolationPending) {
+			const cwd = (options?.fork ? this._chats.get(options.fork.source.toString())?.cwd : undefined) ?? options?.workingDirectories?.[0]?.fsPath ?? os.homedir();
+			const shared = await this._getConnection();
+			const mcpServers = await this._mcp.forNewSession(owner.get(), shared.initialize.agentCapabilities,
+				workspaceless ? { kind: 'workspaceless' } : { kind: 'directory', uri: URI.file(cwd) });
+			if (mcpServers) {
+				return this._createNativeChat(chat, owner, options, cwd, shared, mcpServers);
+			}
 		}
-		return this._createNativeChat(chat, owner, options, cwd, shared, mcpServers);
+		// The first send supplies the final folder and its tool enablement.
+		this._provisional.set(chat.toString(), { owner, options });
+		return { provisional: true };
 	}
 
 	private async _createNativeChat(chat: URI, owner: IAgentChatContext['owner'], options: IAgentCreateChatOptions | undefined, cwd: string, shared: IAcpConnection, mcpServers: readonly AcpMcpServer[], token = CancellationToken.None): Promise<IAgentCreateChatResult> {
