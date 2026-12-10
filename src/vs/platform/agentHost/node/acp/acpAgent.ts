@@ -8,6 +8,7 @@ import * as os from 'os';
 import { CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
+import { equals } from '../../../../base/common/objects.js';
 import { observableValue, type IObservable, type ISettableObservable } from '../../../../base/common/observable.js';
 import { basename } from '../../../../base/common/path.js';
 import { hasKey } from '../../../../base/common/types.js';
@@ -265,6 +266,9 @@ export class AcpAgent extends Disposable implements IAgent {
 			state.configOptions = [];
 			state.modes = undefined;
 			this._applySetup(state, setup);
+			if (!state.preparingTurn) {
+				this._refreshModeConfig(state);
+			}
 			return connection;
 		} catch (error) {
 			if (connection.dedicated) {
@@ -514,6 +518,7 @@ export class AcpAgent extends Disposable implements IAgent {
 		// Capture the submitted choice before rebinding; later UI changes belong to the next turn.
 		const target = { session: state.owner().toString(), chat: chat.toString() };
 		const selected = selectedAcpMode(this._configuration.getChatConfigValues(target), this._modeHints);
+		const previousConnection = state.connection;
 		const preparingTurn = new CancellationTokenSource();
 		state.preparingTurn = preparingTurn;
 		const mapper = new AcpTurnMapper(chat, turnId ?? generateUuid());
@@ -522,6 +527,9 @@ export class AcpAgent extends Disposable implements IAgent {
 			connection = await this._ensureBound(state);
 			if (selected !== undefined && !preparingTurn.token.isCancellationRequested) {
 				await this._setMode(state, connection, selected);
+			}
+			if (connection !== previousConnection) {
+				this._refreshModeConfig(state);
 			}
 			if (preparingTurn.token.isCancellationRequested) {
 				this._fire(mapper.finish('cancelled'));
@@ -601,6 +609,21 @@ export class AcpAgent extends Disposable implements IAgent {
 		return state;
 	}
 
+	private _refreshModeConfig(state: IAcpChatState): void {
+		const target = { session: state.owner().toString(), chat: state.chat.toString() };
+		this._configuration.refreshChatConfig(target, current => {
+			const result = acpModeConfig(state.modes, this._modeHints, current);
+			// A newer selection made while the peer was answering belongs to the next turn.
+			if (state.preparingTurn) {
+				const pending = selectedAcpMode(current.values, this._modeHints);
+				if (pending && state.modes?.choices.some(choice => choice.id === pending)) {
+					return acpModeConfig({ ...state.modes, current: pending }, this._modeHints, current);
+				}
+			}
+			return result;
+		});
+	}
+
 	private _applySetup(state: IAcpChatState, setup: IAcpSessionSetup | null | undefined): void {
 		const modes = readAcpModes(setup);
 		if (modes) {
@@ -630,13 +653,17 @@ export class AcpAgent extends Disposable implements IAgent {
 			return;
 		}
 		if (params.update.sessionUpdate === 'current_mode_update' || params.update.sessionUpdate === 'config_option_update') {
-			const before = state.modes?.current;
+			const previous = state.modes;
+			const before = previous?.current;
 			if (params.update.sessionUpdate === 'config_option_update') {
 				this._applySetup(state, { configOptions: (params.update as { configOptions: readonly IAcpSessionConfigOption[] }).configOptions });
 			} else if (state.modes && hasKey(params.update, { currentModeId: true }) && typeof params.update.currentModeId === 'string') {
 				state.modes = { ...state.modes, current: params.update.currentModeId };
 			}
-			if (state.modes && before !== state.modes.current && !state.preparingTurn) {
+			const hasCurrent = state.modes?.choices.some(choice => choice.id === state.modes?.current);
+			if (!equals(previous?.choices, state.modes?.choices) || previous?.choices.some(choice => choice.id === before) !== hasCurrent) {
+				this._refreshModeConfig(state);
+			} else if (state.modes && before !== state.modes.current && !state.preparingTurn) {
 				const target = { session: state.owner().toString(), chat: state.chat.toString() };
 				const selected = selectedAcpMode(this._configuration.getChatConfigValues(target), this._modeHints);
 				if (selected === undefined || selected === before) {

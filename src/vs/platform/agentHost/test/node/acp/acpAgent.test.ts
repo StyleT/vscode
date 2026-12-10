@@ -53,7 +53,7 @@ suite('AcpAgent', () => {
 		agent = new AcpAgent({ id: 'qwen', displayName: 'Qwen Code', command: 'qwen', args: ['--acp'] }, () => {
 			launches++;
 			return agentProcess.transport;
-		}, new NullLogService(), upcastPartial<IAgentConfigurationService>({ getRootValue: () => undefined, getChatConfigValues: () => configValues, updateChatConfig: (_target, patch) => Object.assign(configValues, patch) }), upcastPartial<IAgentHostCustomizationEnablementService>({}));
+		}, new NullLogService(), upcastPartial<IAgentConfigurationService>({ getRootValue: () => undefined, getChatConfigValues: () => configValues, updateChatConfig: (_target, patch) => Object.assign(configValues, patch), refreshChatConfig: () => { } }), upcastPartial<IAgentHostCustomizationEnablementService>({}));
 		signals = [];
 		agent.onDidChatProgress(s => signals.push(s));
 	});
@@ -209,6 +209,25 @@ suite('AcpAgent', () => {
 		]);
 	});
 
+	test('draft semantic hints label the picker without submitting a mode the user did not select', async () => {
+		const hints = [{ id: 'w', name: 'Write', role: 'interactive' }, { id: 'r', name: 'Research', role: 'plan' }] as const;
+		const provider = new AcpAgent({ id: 'example', command: 'wrapper', modes: hints }, () => agentProcess.transport, new NullLogService(),
+			upcastPartial<IAgentConfigurationService>({ getRootValue: () => undefined }), upcastPartial<IAgentHostCustomizationEnablementService>({}));
+		try {
+			const draft = await provider.resolveChatConfig({});
+			assert.deepStrictEqual(draft.schema.properties.mode.enumLabels, ['Write', 'Research']);
+			assert.strictEqual(draft.schema.properties.mode.default, 'interactive');
+			assert.deepStrictEqual(draft.values, {});
+			assert.strictEqual((await provider.resolveChatConfig({ config: { mode: 'plan' } })).values.mode, 'plan');
+			agentProcess.handlers.set('session/new', () => ({ sessionId: 'native-r', modes: { currentModeId: 'r', availableModes: hints } }));
+			await provider.chats.createChat(chat, session, { config: draft.values });
+			assert.strictEqual(provider.getBoundChatConfig(chat, draft)?.values.mode, 'plan');
+			assert.deepStrictEqual(agentProcess.received.map(call => call.method), ['initialize', 'session/new']);
+		} finally {
+			provider.dispose();
+		}
+	});
+
 	test('a rejected or unconfirmed mode never sends the prompt or changes the confirmed value', async () => {
 		const option = { ...modelOption, id: 'workflow', category: 'mode' };
 		agentProcess.handlers.set('session/new', () => ({ sessionId: 'native-1', configOptions: [option] }));
@@ -234,7 +253,7 @@ suite('AcpAgent', () => {
 		configValues.acpMode = 'qwen3-max';
 		const sending = agent.chats.sendMessage(chat, 'cancel me', undefined, undefined, 'cancelled-mode');
 		await agentProcess.nextMessage('session/set_config_option');
-		await agent.chats.abort(chat);
+		await agent.chats.abort(chat, session);
 		await ack.complete();
 		await sending;
 		assert.ok(!agentProcess.received.some(m => m.method === 'session/prompt'));
@@ -277,7 +296,7 @@ suite('AcpAgent', () => {
 		agentProcess.handlers.set('session/prompt', () => ({ stopReason: 'end_turn' }));
 		const peers = [agentProcess, dedicated];
 		const provider = new AcpAgent({ id: 'fixture', command: 'fixture' }, () => peers.shift()!.transport, log, upcastPartial<IAgentConfigurationService>({
-			getRootValue: config.getRootValue.bind(config), getChatConfigValues: () => ({ acpMode: 'read' }),
+			getRootValue: config.getRootValue.bind(config), getChatConfigValues: () => ({ acpMode: 'read' }), refreshChatConfig: () => { },
 		}), enablement);
 		try {
 			await provider.chats.createChat(chat, session, { workingDirectories: [URI.file(workspace)] });
