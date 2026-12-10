@@ -3,8 +3,8 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { createPublicKey, verify as verifySignature } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { createPublicKey, verify as verifySignature } from 'crypto';
+import { promises as fs } from 'fs';
 import { buffer, validateZip } from '../../../base/node/zip.js';
 import { ExtensionSignatureVerificationCode } from '../common/extensionManagement.js';
 import type { ExtensionSignatureVerificationResult } from './extensionSignatureVerificationService.js';
@@ -18,6 +18,6 @@ MCowBQYDK2VwAyEAje+vAaSS1zHV5WHCJSa5UXvxRo6+yerEU3IEmtuEuF4=
 export async function verify(vsix: string, archive: string): Promise<ExtensionSignatureVerificationResult> {
 	await validateZip(archive, { maxEntries: 8, maxUncompressedSize: 1024 * 1024 });
 	const signature = await buffer(archive, '.signature.sig');
-	const valid = signature.length === 64 && verifySignature(null, await readFile(vsix), registryKey, signature);
+	const valid = signature.length === 64 && verifySignature(null, await fs.readFile(vsix), registryKey, signature);
 	return { didExecute: true, code: valid ? ExtensionSignatureVerificationCode.Success : ExtensionSignatureVerificationCode.SignatureIsNotValid };
 }

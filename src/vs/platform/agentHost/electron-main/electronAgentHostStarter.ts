@@ -3,8 +3,8 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { join } from '../../../base/common/path.js';
+import { SymlinkSupport } from '../../../base/node/pfs.js';
 import { DeferredPromise } from '../../../base/common/async.js';
 import { Disposable, DisposableMap, DisposableStore, toDisposable } from '../../../base/common/lifecycle.js';
 import { Emitter } from '../../../base/common/event.js';
@@ -184,7 +184,7 @@ export class ElectronAgentHostStarter extends Disposable implements IAgentHostSt
 		// and leave builds without bundled SDKs on their existing download path.
 		for (const [id, key] of [['codex', 'VSCODE_AGENT_HOST_CODEX_SDK_ROOT'], ['claude', 'VSCODE_AGENT_HOST_CLAUDE_SDK_ROOT']] as const) {
 			const root = join(process.resourcesPath, 'tono-sdks', id);
-			if (!sdkEnv[key] && !process.env[key] && !shellEnv[key] && existsSync(join(root, 'node_modules'))) {
+			if (!sdkEnv[key] && !process.env[key] && !shellEnv[key] && await SymlinkSupport.existsDirectory(join(root, 'node_modules'))) {
 				sdkEnv[key] = root;
 			}
 		}
