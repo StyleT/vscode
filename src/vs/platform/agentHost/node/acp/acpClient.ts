@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { CancellationError } from '../../../../base/common/errors.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable, type IDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
@@ -45,7 +46,7 @@ export interface IAcpClient extends IDisposable {
 	/** Fires once when the agent process exits (clean or otherwise). */
 	readonly onExit: Event<{ readonly code: number | null; readonly signal: NodeJS.Signals | null }>;
 
-	request<M extends AgentRequestMethod>(method: M, params: IAcpAgentRequests[M][0]): Promise<IAcpAgentRequests[M][1]>;
+	request<M extends AgentRequestMethod>(method: M, params: IAcpAgentRequests[M][0], token?: CancellationToken): Promise<IAcpAgentRequests[M][1]>;
 
 	notify<M extends keyof IAcpAgentNotifications>(method: M, params: IAcpAgentNotifications[M]): void;
 
@@ -74,6 +75,7 @@ export class AcpClient extends Disposable implements IAcpClient {
 	private readonly _notificationHandlers = new Map<string, (params: unknown) => void>();
 	private readonly _requestHandlers = new Map<string, (params: unknown) => Promise<AcpRequestHandlerResult<unknown>>>();
 
+	private _writeFailed = false;
 	private _exited = false;
 	private _disposed = false;
 	private _buf = '';
@@ -85,6 +87,13 @@ export class AcpClient extends Disposable implements IAcpClient {
 	) {
 		super();
 		this._register(this._transport.onExit(e => this._handleExit(e)));
+		// stdin may report EPIPE after write() returns or while disposal ends the stream.
+		const onWriteError = () => this._handleWriteFailure();
+		this._transport.stdin.on('error', onWriteError);
+		this._transport.stdin.once('close', () => {
+			this._handleWriteFailure();
+			this._transport.stdin.off('error', onWriteError);
+		});
 		this._transport.stdout.setEncoding?.('utf8');
 		const onData = (chunk: string | Buffer) => this._onData(typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
 		this._transport.stdout.on('data', onData);
@@ -180,16 +189,25 @@ export class AcpClient extends Disposable implements IAcpClient {
 	}
 
 	private _write(message: IWireMessage): boolean {
-		if (this._exited || this._disposed) {
+		if (this._writeFailed || this._exited || this._disposed) {
 			return false;
 		}
 		try {
 			this._transport.stdin.write(JSON.stringify(message) + '\n');
 			return true;
 		} catch (err) {
+			this._handleWriteFailure();
 			this._log('error', `write failed: ${err instanceof Error ? err.message : String(err)}`);
 			return false;
 		}
+	}
+
+	private _handleWriteFailure(): void {
+		this._writeFailed = true;
+		for (const pending of this._pending.values()) {
+			pending.reject(new JsonRpcError(JsonRpcErrorCode.InternalError, 'ACP agent stdin closed'));
+		}
+		this._pending.clear();
 	}
 
 	private _handleExit(e: { code: number | null; signal: NodeJS.Signals | null }): void {
@@ -205,21 +223,26 @@ export class AcpClient extends Disposable implements IAcpClient {
 		this._onExit.fire(e);
 	}
 
-	request<M extends AgentRequestMethod>(method: M, params: IAcpAgentRequests[M][0]): Promise<IAcpAgentRequests[M][1]> {
-		if (this._disposed) {
+	request<M extends AgentRequestMethod>(method: M, params: IAcpAgentRequests[M][0], token = CancellationToken.None): Promise<IAcpAgentRequests[M][1]> {
+		if (this._disposed || token.isCancellationRequested) {
 			return Promise.reject(new CancellationError());
 		}
 		if (this._exited) {
 			return Promise.reject(new JsonRpcError(JsonRpcErrorCode.InternalError, 'ACP agent has exited'));
 		}
 		const id = this._nextId++;
-		return new Promise((resolve, reject) => {
+		let listener: IDisposable | undefined;
+		return new Promise<IAcpAgentRequests[M][1]>((resolve, reject) => {
+			listener = token.onCancellationRequested(() => {
+				this._pending.delete(id);
+				reject(new CancellationError());
+			});
 			this._pending.set(id, { method, resolve: resolve as (v: unknown) => void, reject });
 			if (!this._write({ jsonrpc: '2.0', id, method, params })) {
 				this._pending.delete(id);
 				reject(new JsonRpcError(JsonRpcErrorCode.InternalError, 'write failed; ACP agent transport closed'));
 			}
-		});
+		}).finally(() => listener?.dispose());
 	}
 
 	notify<M extends keyof IAcpAgentNotifications>(method: M, params: IAcpAgentNotifications[M]): void {

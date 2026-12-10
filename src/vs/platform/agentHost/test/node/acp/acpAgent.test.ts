@@ -58,7 +58,7 @@ suite('AcpAgent', () => {
 			getChatConfigValues: () => configValues,
 			updateChatConfig: (_target, patch) => Object.assign(configValues, patch),
 			refreshChatConfig: (_target, resolve) => { configValues = resolve({ schema: { type: 'object', properties: {} }, values: configValues }).values; },
-		}), upcastPartial<IAgentHostCustomizationEnablementService>({}));
+		}), upcastPartial<IAgentHostCustomizationEnablementService>({ getWorkingDirectoryState: () => ({ kind: 'workspaceless' }) }));
 		signals = [];
 		agent.onDidChatProgress(s => signals.push(s));
 	});
@@ -136,11 +136,44 @@ suite('AcpAgent', () => {
 		await untilSignal(s => s.kind === 'pending_confirmation');
 		const pending = signals.find(s => s.kind === 'pending_confirmation')!;
 		assert.ok(pending.kind === 'pending_confirmation');
-		assert.strictEqual(pending.state.toolCallId, 'call-1');
+		assert.notStrictEqual(pending.state.toolCallId, 'call-1');
 		assert.strictEqual(pending.permissionKind, AgentPermissionKind.Write);
-		agent.respondToPermissionRequest('call-1', true);
+		agent.respondToPermissionRequest(pending.state.toolCallId, true);
 		assert.deepStrictEqual(await answered.p, { outcome: { outcome: 'selected', optionId: 'yes' } });
 	});
+
+	for (const disposeFirst of [false, true]) {
+		test(`routes identical native permission IDs when the first chat is ${disposeFirst ? 'disposed' : 'approved'}`, async () => {
+			const other = URI.parse('ahp-chat://chat-2/session');
+			let nextSession = 0;
+			agentProcess.handlers.set('session/new', () => ({ sessionId: String(++nextSession) }));
+			const done = new DeferredPromise<void>();
+			agentProcess.handlers.set('session/prompt', async () => { await done.p; return { stopReason: 'end_turn' }; });
+			await createChat();
+			await agent.chats.createChat(other, session);
+			await agent.chats.sendMessage(chat, 'first', undefined, undefined, 'one');
+			await agent.chats.sendMessage(other, 'second', undefined, undefined, 'two');
+			const request = (sessionId: string) => agentProcess.request('session/request_permission', {
+				sessionId, toolCall: { toolCallId: 'call-1', kind: 'edit' },
+				options: [{ optionId: sessionId + '-allow', name: 'Allow', kind: 'allow_once' }, { optionId: sessionId + '-deny', name: 'Reject', kind: 'reject_once' }],
+			});
+			const first = request('1');
+			const second = request('2');
+			await untilSignal(s => s.kind === 'pending_confirmation' && s.chat.toString() === other.toString());
+			const confirmations = signals.filter(s => s.kind === 'pending_confirmation');
+			assert.strictEqual(confirmations.length, 2);
+			assert.notStrictEqual(confirmations[0].state.toolCallId, confirmations[1].state.toolCallId);
+			if (disposeFirst) {
+				agentProcess.handlers.set('session/close', () => ({}));
+				await agent.chats.disposeChat(chat, session);
+			}
+			agent.respondToPermissionRequest(confirmations[1].state.toolCallId, false);
+			agent.respondToPermissionRequest(confirmations[0].state.toolCallId, true);
+			assert.deepStrictEqual(await second, { outcome: { outcome: 'selected', optionId: '2-deny' } });
+			assert.deepStrictEqual(await first, { outcome: disposeFirst ? { outcome: 'cancelled' } : { outcome: 'selected', optionId: '1-allow' } });
+			await done.complete();
+		});
+	}
 
 	test('abort cancels the turn and outstanding permission prompts', async () => {
 		const answered = new DeferredPromise<unknown>();
@@ -219,7 +252,7 @@ suite('AcpAgent', () => {
 	test('draft semantic hints label the picker without submitting a mode the user did not select', async () => {
 		const hints = [{ id: 'w', name: 'Write', role: 'interactive' }, { id: 'r', name: 'Research', role: 'plan' }] as const;
 		const provider = new AcpAgent({ id: 'example', command: 'wrapper', modes: hints }, () => agentProcess.transport, new NullLogService(),
-			upcastPartial<IAgentConfigurationService>({ getRootValue: () => undefined }), upcastPartial<IAgentHostCustomizationEnablementService>({}));
+			upcastPartial<IAgentConfigurationService>({ getRootValue: () => undefined }), upcastPartial<IAgentHostCustomizationEnablementService>({ getWorkingDirectoryState: () => ({ kind: 'workspaceless' }) }));
 		try {
 			const draft = await provider.resolveChatConfig({});
 			assert.deepStrictEqual(draft.schema.properties.mode.enumLabels, ['Write', 'Research']);
@@ -248,24 +281,34 @@ suite('AcpAgent', () => {
 		assert.ok(!agentProcess.received.some(m => m.method === 'session/prompt'));
 	});
 
-	test('cancelling during mode confirmation does not send a prompt', async () => {
-		const option = { ...modelOption, id: 'workflow', category: 'mode' };
-		const ack = new DeferredPromise<void>();
-		agentProcess.handlers.set('session/new', () => ({ sessionId: 'native-1', configOptions: [option] }));
-		agentProcess.handlers.set('session/set_config_option', async params => {
-			await ack.p;
-			return { configOptions: [{ ...option, currentValue: params.value }] };
+	for (const legacy of [false, true]) {
+		test(`cancels a stalled ${legacy ? 'legacy' : 'config-backed'} mode setter and allows the next turn`, async () => {
+			const option = { ...modelOption, id: 'workflow', category: 'mode' };
+			const ack = new DeferredPromise<void>();
+			const method = legacy ? 'session/set_mode' : 'session/set_config_option';
+			agentProcess.handlers.set('session/new', () => ({
+				sessionId: 'native-1', ...(legacy ? { modes: { currentModeId: option.currentValue, availableModes: option.options.map(o => ({ id: o.value, name: o.name })) } } : { configOptions: [option] }),
+			}));
+			agentProcess.handlers.set(method, async () => { await ack.p; return { configOptions: [{ ...option, currentValue: 'qwen3-max' }] }; });
+			await createChat();
+			configValues.acpMode = 'qwen3-max';
+			const sending = agent.chats.sendMessage(chat, 'cancel me', undefined, undefined, 'cancelled-mode');
+			await agentProcess.nextMessage(method);
+			await agent.chats.abort(chat, session);
+			await sending;
+			assert.ok(!agentProcess.received.some(m => m.method === 'session/prompt'));
+			assert.ok(signals.some(s => s.kind === 'action' && s.action.type === ActionType.ChatTurnCancelled));
+			configValues.acpMode = option.currentValue;
+			agentProcess.handlers.set(method, () => ({ configOptions: [option] }));
+			agentProcess.handlers.set('session/prompt', () => ({ stopReason: 'end_turn' }));
+			await agent.chats.sendMessage(chat, 'retry', undefined, undefined, 'next');
+			assert.strictEqual(agentProcess.received.filter(m => m.method === method).length, 2);
+			await ack.complete();
+			await timeout(0);
+			assert.strictEqual(agent.getBoundChatConfig(chat, undefined)?.values.acpMode, option.currentValue);
+			assert.strictEqual(agentProcess.received.filter(m => m.method === 'session/prompt').length, 1);
 		});
-		await createChat();
-		configValues.acpMode = 'qwen3-max';
-		const sending = agent.chats.sendMessage(chat, 'cancel me', undefined, undefined, 'cancelled-mode');
-		await agentProcess.nextMessage('session/set_config_option');
-		await agent.chats.abort(chat, session);
-		await ack.complete();
-		await sending;
-		assert.ok(!agentProcess.received.some(m => m.method === 'session/prompt'));
-		assert.ok(signals.some(s => s.kind === 'action' && s.action.type === ActionType.ChatTurnCancelled));
-	});
+	}
 
 	test('legacy mode updates between turns follow the native chat without echoing a setter', async () => {
 		agentProcess.handlers.set('session/new', () => ({ sessionId: 'native-1', modes: { currentModeId: 'x', availableModes: [{ id: 'x', name: 'X' }, { id: 'y', name: 'Y' }] } }));
@@ -611,8 +654,24 @@ suite('AcpAgent', () => {
 		const result = await agent.materializeChat(externalChat, externalSession, undefined);
 		assert.deepStrictEqual(agentProcess.received.map(m => m.method), ['initialize', 'session/list', 'session/resume']);
 		assert.deepStrictEqual(agentProcess.received.at(-1)!.params, { sessionId: 'ext-1', cwd: workspace, mcpServers: [] });
-		assert.deepStrictEqual(result, { providerData: JSON.stringify({ sessionId: 'ext-1', cwd: workspace }) });
+		assert.deepStrictEqual(result, { providerData: JSON.stringify({ sessionId: 'ext-1', cwd: workspace, defaultModelId: 'qwen3-coder' }) });
 		assert.ok(await agent.getChatMetadata(externalChat));
+		agentProcess.handlers.set('session/set_config_option', params => ({ configOptions: [{ ...modelOption, currentValue: params.value }] }));
+		await agent.chats.changeModel(externalChat, { id: 'qwen3-max' }, externalSession);
+		const freshPeer = new FakeAcpAgentProcess();
+		freshPeer.handlers.set('session/resume', () => ({ configOptions: [{ ...modelOption, currentValue: 'qwen3-max' }] }));
+		freshPeer.handlers.set('session/set_config_option', () => ({ configOptions: [modelOption] }));
+		const fresh = new AcpAgent({ id: 'qwen', command: 'fixture' }, () => freshPeer.transport, new NullLogService(),
+			upcastPartial<IAgentConfigurationService>({ getRootValue: () => undefined, getChatConfigValues: () => ({}), refreshChatConfig: () => { } }),
+			upcastPartial<IAgentHostCustomizationEnablementService>({}));
+		try {
+			await fresh.materializeChat(externalChat, externalSession, result.providerData);
+			await fresh.chats.changeModel(externalChat, { id: 'default' }, externalSession);
+			assert.deepStrictEqual(freshPeer.received.at(-1)?.params, { sessionId: 'ext-1', configId: 'model', value: 'qwen3-coder' });
+		} finally {
+			fresh.dispose();
+			freshPeer.dispose();
+		}
 	});
 
 	test('fails to restore a session the agent does not list', async () => {

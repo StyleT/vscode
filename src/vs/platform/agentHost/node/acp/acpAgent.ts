@@ -68,6 +68,7 @@ interface IAcpConnection {
 
 interface IAcpChatState {
 	modes?: IAcpModes;
+	modeConfirmationPending?: boolean;
 	preparingTurn?: CancellationTokenSource;
 	defaultModelId?: string;
 	readonly owner: () => URI;
@@ -92,7 +93,7 @@ interface IAcpChatProviderData {
 }
 
 interface IPendingPermission {
-	readonly sessionId: string;
+	readonly turn: AcpTurnMapper;
 	readonly options: readonly IAcpPermissionOption[];
 	readonly resolve: (result: IAcpRequestPermissionResult) => void;
 }
@@ -210,7 +211,7 @@ export class AcpAgent extends Disposable implements IAgent {
 		}
 		disposables.add(client);
 		disposables.add(client.onNotification('session/update', params => this._handleSessionUpdate(client, params)));
-		disposables.add(client.onRequest('session/request_permission', params => this._handlePermissionRequest(params).then(result => ({ result }))));
+		disposables.add(client.onRequest('session/request_permission', params => this._handlePermissionRequest(client, params).then(result => ({ result }))));
 		let connection: IAcpConnection | undefined;
 		disposables.add(client.onExit(e => {
 			this._logService.info(`[ACP:${this._config.id}] agent process exited (code=${e.code}, signal=${e.signal})`);
@@ -266,13 +267,8 @@ export class AcpAgent extends Disposable implements IAgent {
 				if (state.turn && !state.turn.ended) {
 					this._fire(state.turn.fail('acpAgentExited', localize('acp.unexpectedExit', "{0} stopped unexpectedly.", this._displayName)));
 				}
+				this._cancelPermissions(state.turn);
 				state.turn = undefined;
-			}
-		}
-		for (const [toolCallId, pending] of this._pendingPermissions) {
-			if (this._chatBySessionId.get(pending.sessionId)?.connection === undefined) {
-				pending.resolve({ outcome: { outcome: 'cancelled' } });
-				this._pendingPermissions.delete(toolCallId);
 			}
 		}
 		connection?.disposables.dispose();
@@ -399,7 +395,7 @@ export class AcpAgent extends Disposable implements IAgent {
 			this._applySetup(state, setup);
 			const mode = !options?.fork && selectedAcpMode(options?.config, this._modeHints);
 			if (mode) {
-				await this._setMode(state, connection, mode);
+				await this._setMode(state, connection, mode, token);
 			}
 			if (options?.model) {
 				await this._setModel(state, connection, options.model);
@@ -443,7 +439,7 @@ export class AcpAgent extends Disposable implements IAgent {
 			this._untrack(state);
 			throw error;
 		}
-		return recovered ? { providerData: JSON.stringify(data) } : undefined;
+		return recovered ? { providerData: this._providerData(state) } : undefined;
 	}
 
 	// #region External chat discovery
@@ -571,7 +567,7 @@ export class AcpAgent extends Disposable implements IAgent {
 	private async _closeNativeChat(state: IAcpChatState): Promise<void> {
 		this._untrack(state);
 		state.preparingTurn?.cancel();
-		this._cancelPermissions(state.sessionId);
+		this._cancelPermissions(state.turn);
 		const connection = state.connection;
 		state.connection = undefined;
 		await this._closeNativeSession(state.sessionId, connection);
@@ -645,7 +641,7 @@ export class AcpAgent extends Disposable implements IAgent {
 		try {
 			connection = await this._ensureBound(state);
 			if (selected !== undefined && !preparingTurn.token.isCancellationRequested) {
-				await this._setMode(state, connection, selected);
+				await this._setMode(state, connection, selected, preparingTurn.token);
 			}
 			if (connection !== previousConnection) {
 				this._refreshModeConfig(state);
@@ -654,6 +650,12 @@ export class AcpAgent extends Disposable implements IAgent {
 				this._fire(mapper.finish('cancelled'));
 				return;
 			}
+		} catch (error) {
+			if (!preparingTurn.token.isCancellationRequested) {
+				throw error;
+			}
+			this._fire(mapper.finish('cancelled'));
+			return;
 		} finally {
 			state.preparingTurn = undefined;
 			preparingTurn.dispose();
@@ -665,7 +667,7 @@ export class AcpAgent extends Disposable implements IAgent {
 		connection.client.request('session/prompt', { sessionId: state.sessionId, prompt: content }).then(
 			result => this._fire(mapper.finish(result.stopReason)),
 			error => this._fire(mapper.fail('acpError', this._describeError(error, connection).message)),
-		).finally(() => this._cancelPermissions(state.sessionId));
+		).finally(() => this._cancelPermissions(mapper));
 	}
 
 	private async _abort(chat: URI): Promise<void> {
@@ -678,7 +680,7 @@ export class AcpAgent extends Disposable implements IAgent {
 		if (!state?.connection || !state.turn || state.turn.ended) {
 			return;
 		}
-		this._cancelPermissions(state.sessionId);
+		this._cancelPermissions(state.turn);
 		state.connection.client.notify('session/cancel', { sessionId: state.sessionId });
 	}
 
@@ -709,22 +711,23 @@ export class AcpAgent extends Disposable implements IAgent {
 		}
 	}
 
-	private async _setMode(state: IAcpChatState, connection: IAcpConnection, mode: string): Promise<void> {
+	private async _setMode(state: IAcpChatState, connection: IAcpConnection, mode: string, token = CancellationToken.None): Promise<void> {
 		const modes = state.modes;
 		if (!modes?.choices.some(choice => choice.id === mode)) {
 			throw new Error(localize('acp.missingMode', "{0} does not offer mode \"{1}\" for this session.", this._displayName, mode));
 		}
-		if (mode === modes.current) {
+		if (mode === modes.current && !state.modeConfirmationPending) {
 			return;
 		}
+		state.modeConfirmationPending = true;
 		if (modes.configId !== undefined) {
-			const result = await connection.client.request('session/set_config_option', { sessionId: state.sessionId, configId: modes.configId, value: mode });
+			const result = await connection.client.request('session/set_config_option', { sessionId: state.sessionId, configId: modes.configId, value: mode }, token);
 			if (state.connection === connection) {
 				this._applySetup(state, { configOptions: result.configOptions });
 				this._publishModeChange(state, modes);
 			}
 		} else {
-			await connection.client.request('session/set_mode', { sessionId: state.sessionId, modeId: mode });
+			await connection.client.request('session/set_mode', { sessionId: state.sessionId, modeId: mode }, token);
 			if (state.connection === connection) {
 				state.modes = { ...modes, current: mode };
 			}
@@ -732,6 +735,7 @@ export class AcpAgent extends Disposable implements IAgent {
 		if (state.connection !== connection || state.modes?.current !== mode) {
 			throw new Error(localize('acp.unconfirmedMode', "{0} did not confirm the selected mode.", this._displayName));
 		}
+		state.modeConfirmationPending = false;
 	}
 
 	private _publishModeChange(state: IAcpChatState, previous: IAcpModes | undefined): void {
@@ -821,16 +825,17 @@ export class AcpAgent extends Disposable implements IAgent {
 		this._fire(state.turn.map(update));
 	}
 
-	private _handlePermissionRequest(params: IAcpRequestPermissionParams): Promise<IAcpRequestPermissionResult> {
+	private _handlePermissionRequest(client: IAcpClient, params: IAcpRequestPermissionParams): Promise<IAcpRequestPermissionResult> {
 		const state = this._chatBySessionId.get(params.sessionId);
-		if (!state?.turn || state.turn.ended) {
+		if (!state?.turn || state.connection?.client !== client || state.turn.ended) {
 			return Promise.resolve({ outcome: { outcome: 'cancelled' } });
 		}
-		const toolCallId = params.toolCall.toolCallId;
+		const turn = state.turn;
+		const toolCallId = turn.hostToolCallId(params.toolCall.toolCallId);
 		const title = params.toolCall.title || params.toolCall.kind || localize('acp.tool', "Tool");
 		return new Promise(resolve => {
-			this._pendingPermissions.set(toolCallId, { sessionId: params.sessionId, options: params.options, resolve });
-			this._fire(state.turn!.beginPermission(params.toolCall));
+			this._pendingPermissions.set(toolCallId, { turn, options: params.options, resolve });
+			this._fire(turn.beginPermission(params.toolCall));
 			const signal: IAgentToolPendingConfirmationSignal = {
 				kind: 'pending_confirmation',
 				chat: state.chat,
@@ -858,9 +863,9 @@ export class AcpAgent extends Disposable implements IAgent {
 		pending.resolve(optionId ? { outcome: { outcome: 'selected', optionId } } : { outcome: { outcome: 'cancelled' } });
 	}
 
-	private _cancelPermissions(sessionId: string): void {
+	private _cancelPermissions(turn: AcpTurnMapper | undefined): void {
 		for (const [toolCallId, pending] of this._pendingPermissions) {
-			if (pending.sessionId === sessionId) {
+			if (pending.turn === turn) {
 				this._pendingPermissions.delete(toolCallId);
 				pending.resolve({ outcome: { outcome: 'cancelled' } });
 			}
