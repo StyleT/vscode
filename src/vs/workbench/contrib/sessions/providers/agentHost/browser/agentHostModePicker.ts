@@ -34,6 +34,7 @@ import { reportNewChatPickerClosed } from '../../../browser/newChatPickerTelemet
 import { ChatPetAchievementIds, didExplicitlyEnableChatPetAutopilot } from '../../../../chat/browser/chatPetAchievements.js';
 import { IChatPetService } from '../../../../chat/browser/chatPetService.js';
 import { getAgentHostModeIcon } from './agentHostModeIcon.js';
+import { getModePickerProperty } from './agentHostModePickerState.js';
 import { AgentHostPermissionPickerDelegate, isWellKnownModeSchema } from './agentHostPermissionPickerDelegate.js';
 import { PermissionPicker } from '../../copilotChatSessions/browser/permissionPicker.js';
 import { AGENT_HOST_PERMISSIONS_SETTINGS_QUERY, createModePickerModeItems, createModePickerPermissionsItems, getModePermissionsPickerAccessibilityProvider, getModePermissionsPickerOptions, getModePickerAriaLabel, IModePickerTrigger, MODE_PERMISSIONS_PICKER_OPEN_ATTRIBUTE, renderModePickerTrigger } from '../../../../chat/browser/agentSessions/agentHost/agentHostModePickerPresentation.js';
@@ -360,7 +361,8 @@ export abstract class AgentHostSessionEnumPicker extends Disposable {
 					optionIdAfter: item.value,
 					optionLabelBefore: previousItem?.label ?? ctx.currentValue,
 					optionLabelAfter: item.label,
-					isPII: native,
+					// Even standardized mode IDs can carry peer- or user-supplied labels.
+					isPII: this._property === SessionConfigKey.Mode,
 				});
 				try {
 					await ctx.provider.setSessionConfigValue(ctx.sessionId, ctx.chat, ctx.property, item.value);
@@ -528,9 +530,7 @@ export class AgentHostModePicker extends AgentHostSessionEnumPicker {
 	}
 
 	protected override _getProperty(schema: SessionConfigSchema): string | undefined {
-		const native = schema.properties[SessionConfigKey.AcpMode];
-		return super._getProperty(schema) ?? (native?.type === 'string' && native.enum?.length && native.enum.every(id => typeof id === 'string')
-			? SessionConfigKey.AcpMode : undefined);
+		return getModePickerProperty(schema)?.key;
 	}
 
 	protected _isWellKnownSchema(schema: SessionConfigPropertySchema): boolean {

@@ -44,7 +44,8 @@ import { ISessionsManagementService } from '../../../../../../workbench/contrib/
 import { ISessionsProvidersService } from '../../../../../../workbench/contrib/sessions/browser/sessionsProvidersService.js';
 import { showMobilePickerSheet, IMobilePickerSheetItem, MOBILE_PICKER_SHEET_CONFIRM } from '../../../../../../workbench/contrib/sessions/browser/mobile/mobilePickerSheet.js';
 import { getAgentHostModeIcon } from '../../../../../../workbench/contrib/sessions/providers/agentHost/browser/agentHostModeIcon.js';
-import { AgentHostPermissionPickerDelegate, isWellKnownAutoApproveSchema, isWellKnownClaudePermissionModeSchema, isWellKnownCodexApprovalsSchema, isWellKnownModeSchema, isWellKnownModeValue } from '../../../../../../workbench/contrib/sessions/providers/agentHost/browser/agentHostPermissionPickerDelegate.js';
+import { getModePickerProperty, getModePickerState } from '../../../../../../workbench/contrib/sessions/providers/agentHost/browser/agentHostModePickerState.js';
+import { AgentHostPermissionPickerDelegate, isWellKnownAutoApproveSchema, isWellKnownClaudePermissionModeSchema, isWellKnownCodexApprovalsSchema } from '../../../../../../workbench/contrib/sessions/providers/agentHost/browser/agentHostPermissionPickerDelegate.js';
 import { normalizeModelPickerOptions } from '../../../../../../workbench/contrib/sessions/browser/chat/sessionModelPickerState.js';
 import { ISessionsProvider } from '../../../../../../workbench/contrib/sessions/common/sessionsProvider.js';
 import { createChatPhoneInputSessionContext, createChatPhoneInputTarget, IChatPhoneInputTarget, matchesChatPhoneInputTarget } from '../../../../../../workbench/contrib/sessions/browser/chatPhoneInputContext.js';
@@ -62,7 +63,7 @@ import { getAgentHostAgentPickerState, setAgentHostAgent } from '../../../../../
 type ChatPhonePickerAction =
 	| { kind: 'mode'; mode: IChatMode }
 	| { kind: 'model'; model: ILanguageModelChatMetadataAndIdentifier }
-	| { kind: 'agentHostMode'; value: string }
+	| { kind: 'agentHostMode'; property: string; value: string }
 	| { kind: 'agentHostModel'; model: ILanguageModelChatMetadataAndIdentifier }
 	| { kind: 'modelConfig'; model: ILanguageModelChatMetadataAndIdentifier; access: IModelConfigurationAccess; key: string; value: unknown }
 	| { kind: 'sessionConfig'; property: string; value: unknown }
@@ -98,9 +99,6 @@ function isGenericPhoneSessionConfigProperty(property: string, schema: SessionCo
 	if (schema.type !== 'string' || !schema.enum?.length) {
 		return false;
 	}
-	if (property === SessionConfigKey.Mode && isWellKnownModeSchema(schema)) {
-		return false;
-	}
 	if ((property === SessionConfigKey.AutoApprove && isWellKnownAutoApproveSchema(schema))
 		|| property === SessionConfigKey.Permissions) {
 		return false;
@@ -113,7 +111,7 @@ type RegisterChatPhonePickerAction = (action: ChatPhonePickerAction) => string;
 function getActionKey(action: ChatPhonePickerAction): string {
 	switch (action.kind) {
 		case 'mode': return JSON.stringify([action.kind, action.mode.id]);
-		case 'agentHostMode': return JSON.stringify([action.kind, action.value]);
+		case 'agentHostMode': return JSON.stringify([action.kind, action.property, action.value]);
 		case 'model':
 		case 'agentHostModel': return JSON.stringify([action.kind, action.model.identifier]);
 		case 'modelConfig': return JSON.stringify([action.kind, action.model.identifier, action.key, action.value]);
@@ -377,26 +375,15 @@ class MobileChatPhoneInputPresenter extends Disposable implements IChatPhonePres
 				}
 			}
 		}
-		const modeSchema = config?.schema.properties[SessionConfigKey.Mode];
-		const modeItems = (modeSchema && isWellKnownModeSchema(modeSchema))
-			? (modeSchema.enum ?? []).map((value, index) => ({
-				value: String(value),
-				label: modeSchema.enumLabels?.[index] ?? String(value),
-				description: modeSchema.enumDescriptions?.[index],
-			}))
-			: [];
-		const rawCurrentMode = config?.values[SessionConfigKey.Mode] ?? modeSchema?.default;
-		const currentModeValue = typeof rawCurrentMode === 'string' && modeItems.some(item => item.value === rawCurrentMode)
-			? rawCurrentMode
-			: modeItems[0]?.value;
+		const mode = getModePickerState(config);
 
-		modeItems.forEach((item, index) => items.push({
-			id: registerAction({ kind: 'agentHostMode', value: item.value }),
+		mode?.items.forEach((item, index) => items.push({
+			id: registerAction({ kind: 'agentHostMode', property: mode.key, value: item.value }),
 			label: item.label,
 			description: item.description,
-			icon: getAgentHostModeIcon(item.value),
-			checked: item.value === currentModeValue,
-			disabled: resolving || !isSessionConfigWritable(modeSchema, isNewSession),
+			icon: mode.key === SessionConfigKey.Mode ? getAgentHostModeIcon(item.value) : undefined,
+			checked: item.value === mode.current,
+			disabled: resolving || !isSessionConfigWritable(mode.schema, isNewSession),
 			sectionTitle: index === 0 ? localize('chatPhoneInput.modeSection', "Agent Mode") : undefined,
 		}));
 
@@ -422,7 +409,7 @@ class MobileChatPhoneInputPresenter extends Disposable implements IChatPhonePres
 		// sets and the check always reflects the current state.
 		if (config) {
 			for (const [property, schema] of Object.entries(config.schema.properties)) {
-				if (!isGenericPhoneSessionConfigProperty(property, schema, isNewSession) || property === getSessionApprovalProperty(config.schema)?.key || property === SessionConfigKey.SandboxEnabled) {
+				if (property === mode?.key || property === SessionConfigKey.AcpMode || !isGenericPhoneSessionConfigProperty(property, schema, isNewSession) || property === getSessionApprovalProperty(config.schema)?.key || property === SessionConfigKey.SandboxEnabled) {
 					continue;
 				}
 				const current = config.values[property] ?? schema.default;
@@ -691,13 +678,13 @@ class MobileChatPhoneInputPresenter extends Disposable implements IChatPhonePres
 			case 'agentHostMode':
 				if (session && configProvider && !configProvider.isSessionConfigResolving(session.sessionId, session.chatResource).get()) {
 					const config = configProvider.getSessionConfig(session.sessionId, session.chatResource);
-					const schema = config?.schema.properties[SessionConfigKey.Mode];
-					if (isSessionConfigWritable(schema, configProvider.getCreateSessionConfig(session.sessionId) !== undefined) && schema && isWellKnownModeValue(schema, action.value)) {
-						const previousMode = String(config?.values[SessionConfigKey.Mode] ?? schema.default ?? '');
-						const operation = configProvider.setSessionConfigValue(session.sessionId, session.chatResource, SessionConfigKey.Mode, action.value);
+					const property = getModePickerProperty(config?.schema);
+					if (property?.key === action.property && property.schema.enum?.includes(action.value) && isSessionConfigWritable(property.schema, configProvider.getCreateSessionConfig(session.sessionId) !== undefined)) {
+						const previousMode = String(config?.values[property.key] ?? property.schema.default ?? '');
+						const operation = configProvider.setSessionConfigValue(session.sessionId, session.chatResource, property.key, action.value);
 						configProvider.trackSessionConfigOperation?.(session.sessionId, operation);
 						await operation;
-						if (didExplicitlyEnableChatPetAutopilot(previousMode, action.value)) {
+						if (property.key === SessionConfigKey.Mode && didExplicitlyEnableChatPetAutopilot(previousMode, action.value)) {
 							this._chatPetService.unlockAchievement(ChatPetAchievementIds.AutopilotEnabled);
 						}
 					}
