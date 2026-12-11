@@ -6795,6 +6795,7 @@ suite('LocalAgentHostSessionsProvider', () => {
 		await timeout(0);
 
 		assert.deepStrictEqual(agentHost.createSessionConfigs.at(-1)?.metadata, {
+			'vscode.isolationPending': true,
 			github: { owner: 'microsoft', repo: 'vscode', pullRequestUrl: 'https://github.com/microsoft/vscode/pull/42' },
 		});
 	});
@@ -10711,13 +10712,15 @@ suite('LocalAgentHostSessionsProvider', () => {
 		});
 	});
 
-	for (const [prewarm, sendIsolation] of [[true, 'worktree'], [true, 'folder'], [false, 'worktree']] as const) {
-		test(`a worktree draft is created in the picked folder only when sessions pre-warm, and Send picks the isolation (prewarm=${prewarm}, send=${sendIsolation})`, async () => {
+	for (const [prewarm, initial, sendIsolation] of [[true, 'worktree', 'worktree'], [true, 'worktree', 'folder'], [false, 'worktree', 'worktree'], [false, 'folder', 'worktree']] as const) {
+		test(`an eager workspace draft leaves isolation open until Send (prewarm=${prewarm}, initial=${initial}, send=${sendIsolation})`, async () => {
 			const configurationService = new TestConfigurationService();
 			await configurationService.setUserConfiguration(AgentHostPrewarmSessionsSettingId, prewarm);
+			await configurationService.setUserConfiguration(USE_WORKTREE_SETTING, initial === 'worktree');
+			const branch = (isolation: string) => isolation === 'worktree' ? 'origin/main' : 'feature';
 			agentHost.resolveSessionConfigResult = {
 				schema: createVSCodeSessionConfigSchema(),
-				values: { isolation: 'worktree', branch: 'origin/main' },
+				values: { isolation: initial, branch: branch(initial) },
 			};
 			let sentConfig: Record<string, unknown> | undefined;
 			const provider = createProvider(disposables, agentHost, undefined, {
@@ -10730,25 +10733,25 @@ suite('LocalAgentHostSessionsProvider', () => {
 				},
 			});
 			const session = provider.createNewSession(URI.file('/home/user/project'), provider.sessionTypes[0].id);
-			await waitForSessionConfig(provider, session, config => config?.values.isolation === 'worktree');
-			if (sendIsolation === 'folder') {
+			await waitForSessionConfig(provider, session, config => config?.values.isolation === initial);
+			if (sendIsolation !== initial) {
 				agentHost.resolveSessionConfigResult = {
 					schema: createVSCodeSessionConfigSchema(),
-					values: { isolation: 'folder', branch: 'feature' },
+					values: { isolation: sendIsolation, branch: branch(sendIsolation) },
 				};
-				await provider.setSessionConfigValue(session.sessionId, session.mainChat.get().resource, SessionConfigKey.Isolation, 'folder');
+				await provider.setSessionConfigValue(session.sessionId, session.mainChat.get().resource, SessionConfigKey.Isolation, sendIsolation);
 			}
 			const chat = await provider.createNewChat(session.sessionId);
 			await provider.sendRequest(session.sessionId, chat.resource, { query: 'hello' });
 
 			assert.deepStrictEqual({
 				created: agentHost.createSessionConfigs.map(created => created.config),
+				isolationPending: agentHost.createSessionConfigs.at(-1)?.metadata?.['vscode.isolationPending'],
 				sent: { isolation: sentConfig?.[SessionConfigKey.Isolation], branch: sentConfig?.[SessionConfigKey.Branch] },
 			}, {
-				created: [prewarm ? { isolation: 'folder' } : { isolation: 'worktree', branch: 'origin/main' }],
-				sent: sendIsolation === 'worktree'
-					? { isolation: 'worktree', branch: 'origin/main' }
-					: { isolation: 'folder', branch: 'feature' },
+				created: [prewarm ? { isolation: 'folder' } : { isolation: initial, branch: branch(initial) }],
+				isolationPending: true,
+				sent: { isolation: sendIsolation, branch: branch(sendIsolation) },
 			});
 		});
 	}
@@ -11393,7 +11396,7 @@ suite('LocalAgentHostSessionsProvider', () => {
 		});
 		await timeout(0);
 
-		assert.deepStrictEqual(agentHost.createSessionConfigs[0]?.metadata, withSessionCreationReference({ existing: 'value' }, {
+		assert.deepStrictEqual(agentHost.createSessionConfigs[0]?.metadata, withSessionCreationReference({ existing: 'value', 'vscode.isolationPending': true }, {
 			session: 'agent-host-copilotcli:/parent',
 			chat: 'agent-host-chat:/parent/default',
 			turnId: 'turn-1',
@@ -19695,6 +19698,36 @@ suite('LocalAgentHostSessionsProvider', () => {
 		const restored = provider.getComparisonPermissionOptionForSession(session.sessionId, 'copilotcli', peerResource);
 		second.dispose();
 		assert.deepStrictEqual({ failed, restored: restored?.id }, { failed: undefined, restored: 'autoApprove' });
+	}));
+
+	test('negotiated default and sibling modes survive draft resolution and only write to their addressed chat', () => runWithFakedTimers<void>({ useFakeTimers: true }, async () => {
+		const id = 'bound-modes';
+		const { provider, peer, peerSummary, state, sessionUri, show } = perChatSession(id, true);
+		const agents = (agentHost.rootState.value as RootState).agents;
+		agentHost.setRootState({ agents, config: { schema: { type: 'object', properties: { [ChatProvidersConfigKey.Enabled]: { type: 'boolean', title: 'Multiple Chat Providers' } } }, values: { [ChatProvidersConfigKey.Enabled]: true } } });
+		const catalog = (second: string): SessionConfigState => ({
+			schema: { type: 'object', properties: { workflow: { type: 'string', title: 'Mode', enum: ['read', second], chatMutable: true, sessionMutable: true } } },
+			values: { workflow: 'read' },
+		});
+		agentHost.setSessionState(id, 'copilotcli', { ...state(), config: catalog('write') });
+		agentHost.setChatState(peer, { ...peerSummary, turns: [], config: catalog('review') });
+		agentHost.resolveSessionConfigResult = { schema: { type: 'object', properties: {} }, values: {} };
+		await timeout(0);
+		const session = provider.getSessions().find(s => s.title.get() === id)!;
+		const main = session.mainChat.get().resource;
+		const sibling = session.resource.with({ fragment: peer });
+		show(session, main, sibling);
+		await waitForSessionConfig(provider, session, config => !!config?.schema.properties.workflow);
+		agentHost.dispatchedActions.length = 0;
+		await provider.setSessionConfigValue(session.sessionId, main, 'workflow', 'write');
+		await timeout(0);
+		assert.deepStrictEqual(provider.getSessionConfig(session.sessionId, main)?.schema.properties.workflow.enum, ['read', 'write']);
+		await provider.setSessionConfigValue(session.sessionId, main, 'workflow', 'read');
+		await provider.setSessionConfigValue(session.sessionId, sibling, 'workflow', 'review');
+		await assert.rejects(provider.setSessionConfigValue(session.sessionId, main, 'workflow', 'review'), /does not offer/);
+		assert.deepStrictEqual(agentHost.dispatchedActions.flatMap(({ channel, action }) => action.type === ActionType.ChatConfigChanged || action.type === ActionType.SessionConfigChanged ? [[channel, action.config.workflow]] : []), [
+			[sessionUri, 'write'], [sessionUri, 'read'], [peer, 'review'],
+		]);
 	}));
 
 	test('a chat backed by another agent renders and writes its config against its own schema from its state', () => runWithFakedTimers<void>({ useFakeTimers: true }, async () => {
